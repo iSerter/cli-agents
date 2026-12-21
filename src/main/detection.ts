@@ -412,6 +412,17 @@ export function verifyOpenCodeModelSubscription(
     }
   }
   const prefix = modelId.split('/')[0]!.toLowerCase()
+  const modelLeaf = modelId.slice(prefix.length + 1).toLowerCase()
+
+  // Built-in OpenCode free hosted models (`opencode/*-free`, `opencode/big-pickle`)
+  // require zero API key and incur zero per-token billing even without an entry in `opencode auth list`.
+  if (prefix === 'opencode' && (modelLeaf.endsWith('-free') || modelLeaf === 'big-pickle')) {
+    return {
+      allowed: true,
+      reason: `Verified built-in free OpenCode model '${modelId}' (zero API-key billing).`
+    }
+  }
+
   const providers = detection.openCodeProviders ?? []
 
   if (providers.length === 0) {

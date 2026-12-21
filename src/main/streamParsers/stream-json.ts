@@ -16,6 +16,7 @@ export interface StreamParseContext {
   sessionId?: string
   reportedModel?: string
   finalText?: string
+  structuredOutput?: unknown
   assistantChunks: string[]
   error?: CliRunError
 }
@@ -150,6 +151,15 @@ export function parseClaudeStreamJsonLine(
       const events: CliEvent[] = []
       const text = extractText(evt.result ?? evt.message ?? evt.content ?? evt.text)
       const isErr = evt.is_error === true || (typeof evt.subtype === 'string' && evt.subtype !== 'success')
+      if (ctx) {
+        if (evt.structured_output !== undefined) {
+          ctx.structuredOutput = evt.structured_output
+        }
+        if (!ctx.reportedModel && evt.modelUsage && typeof evt.modelUsage === 'object') {
+          const models = Object.keys(evt.modelUsage as Record<string, unknown>)
+          if (models.length > 0) ctx.reportedModel = models[0]
+        }
+      }
       if (text && !isErr && ctx) {
         ctx.finalText = text
       }

@@ -13,6 +13,7 @@ export interface AntigravityParseContext {
   conversationId?: string
   reportedModel?: string
   finalText?: string
+  structuredOutput?: unknown
   deltaTexts: string[]
   error?: CliRunError
 }
@@ -207,6 +208,9 @@ export function parseAntigravityStreamJsonLine(
         }
         if (typeof result.model === 'string' && result.model) {
           ctx.reportedModel = result.model
+        }
+        if (result.structured_output !== undefined) {
+          ctx.structuredOutput = result.structured_output
         }
       }
 

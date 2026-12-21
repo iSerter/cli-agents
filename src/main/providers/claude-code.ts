@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { extractJsonCandidate } from '../../common/json-extract'
 import type {
   CliAgentProvider,
   CliCapabilities,
@@ -49,7 +50,7 @@ export function buildClaudeArgs(
   req: CliRunRequest,
   opts?: { permissionModeOverride?: string }
 ): string[] {
-  const isJsonMode = req.outputMode === 'json' || !!req.jsonSchema
+  const isJsonMode = req.outputMode === 'json'
   const mode = req.mode ?? 'read-only'
   const args = [
     '--print',
@@ -66,7 +67,7 @@ export function buildClaudeArgs(
       '--allowedTools',
       tools,
       '--permission-mode',
-      opts?.permissionModeOverride ?? 'plan',
+      opts?.permissionModeOverride ?? 'dontAsk',
       '--strict-mcp-config'
     )
   } else {
@@ -197,7 +198,7 @@ export class ClaudeCodeProvider implements CliAgentProvider {
       return { exitCode: -1, durationMs: Date.now() - started, error }
     }
 
-    const isJsonMode = req.outputMode === 'json' || !!req.jsonSchema
+    const isJsonMode = req.outputMode === 'json'
     const args = buildClaudeArgs(req, { permissionModeOverride })
 
     req.onEvent({ kind: 'session-start', provider: 'claude-code', model: req.model, cwd: req.cwd })
@@ -326,6 +327,18 @@ export class ClaudeCodeProvider implements CliAgentProvider {
           : fallbackLines.length > 0
             ? fallbackLines.join('\n')
             : undefined)
+      if (parseCtx.structuredOutput !== undefined) {
+        structuredOutput = parseCtx.structuredOutput
+        if (!text) {
+          text =
+            typeof structuredOutput === 'string'
+              ? structuredOutput
+              : JSON.stringify(structuredOutput)
+        }
+      } else if (req.jsonSchema && text && !error) {
+        const extracted = extractJsonCandidate(text)
+        structuredOutput = extracted !== undefined ? extracted : text
+      }
     }
 
     // L1 fallback: if `--permission-mode plan` restricted output without any answer

@@ -32,15 +32,28 @@ describe('L1: enforced read-only vs write CLI arguments and configs', () => {
     onEvent: () => {}
   }
 
-  it('restricts Claude Code to Read,Glob,Grep + plan mode + strict-mcp-config by default', () => {
+  it('restricts Claude Code to Read,Glob,Grep + dontAsk mode + strict-mcp-config by default', () => {
     const args = buildClaudeArgs(baseReq)
     expect(args).toContain('--tools')
     expect(args[args.indexOf('--tools') + 1]).toBe('Read,Glob,Grep')
     expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep')
-    expect(args[args.indexOf('--permission-mode') + 1]).toBe('plan')
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('dontAsk')
     expect(args).toContain('--strict-mcp-config')
     expect(args).not.toContain('--dangerously-skip-permissions')
     expect(args).not.toContain('--bare')
+
+    // Keeps stream-json even when --json-schema is set so live tool/thinking events stream to UI
+    const schemaArgs = buildClaudeArgs({ ...baseReq, jsonSchema: { type: 'object' } })
+    expect(schemaArgs[schemaArgs.indexOf('--output-format') + 1]).toBe('stream-json')
+    expect(schemaArgs).toContain('--json-schema')
+
+    // Explicit outputMode: 'json' still uses --output-format json
+    const explicitJsonArgs = buildClaudeArgs({
+      ...baseReq,
+      outputMode: 'json',
+      jsonSchema: { type: 'object' }
+    })
+    expect(explicitJsonArgs[explicitJsonArgs.indexOf('--output-format') + 1]).toBe('json')
 
     const writeArgs = buildClaudeArgs({ ...baseReq, mode: 'write' })
     expect(writeArgs).not.toContain('--tools')
@@ -49,9 +62,17 @@ describe('L1: enforced read-only vs write CLI arguments and configs', () => {
 
   it('passes --mode plan --no-server --disable-slash-commands --sandbox --effort to agy in read-only mode', () => {
     const args = buildAntigravityArgs(
-      { ...baseReq, model: 'gemini-4-neon-high', effort: 'high', resumeSessionId: 'conv-1' },
+      {
+        ...baseReq,
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        resumeSessionId: 'conv-1',
+        jsonSchema: { type: 'object' }
+      },
       '/tmp/p.txt'
     )
+    expect(args[args.indexOf('--output-format') + 1]).toBe('stream-json')
+    expect(args).toContain('--json-schema')
     expect(args).toContain('--no-server')
     expect(args).toContain('--disable-slash-commands')
     expect(args).toContain('--sandbox')
@@ -210,6 +231,7 @@ describe('L3: zero-token subscription auth parsers', () => {
     expect(parsed.authMethod).toBe('subscription')
 
     const det = { installed: true, ...parsed }
+    expect(verifyOpenCodeModelSubscription(det, 'opencode/deepseek-v4.1-flash-free').allowed).toBe(true)
     expect(verifyOpenCodeModelSubscription(det, 'opencode-go/gpt-6-luna').allowed).toBe(true)
     expect(verifyOpenCodeModelSubscription(det, 'google/gemini-2.5-pro').allowed).toBe(false)
     expect(verifyOpenCodeModelSubscription(det, 'groq/llama-3').allowed).toBe(false)

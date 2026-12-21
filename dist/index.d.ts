@@ -735,6 +735,7 @@ interface AntigravityParseContext {
     conversationId?: string;
     reportedModel?: string;
     finalText?: string;
+    structuredOutput?: unknown;
     deltaTexts: string[];
     error?: CliRunError;
 }
@@ -756,6 +757,7 @@ interface StreamParseContext {
     sessionId?: string;
     reportedModel?: string;
     finalText?: string;
+    structuredOutput?: unknown;
     assistantChunks: string[];
     error?: CliRunError;
 }

@@ -40,7 +40,7 @@ const CAPABILITIES: CliCapabilities = {
 }
 
 export function buildAntigravityArgs(req: CliRunRequest, promptFile: string): string[] {
-  const isJsonMode = req.outputMode === 'json' || !!req.jsonSchema
+  const isJsonMode = req.outputMode === 'json'
   const mode = req.mode ?? 'read-only'
   const args: string[] = [
     '--output-format',
@@ -181,7 +181,7 @@ export class AntigravityProvider implements CliAgentProvider {
     const promptFile = join(privateTmpDir, 'prompt.txt')
     await writeFile(promptFile, composedPrompt, { encoding: 'utf-8', mode: 0o600 })
 
-    const isJsonMode = req.outputMode === 'json' || !!req.jsonSchema
+    const isJsonMode = req.outputMode === 'json'
     const args = buildAntigravityArgs(req, promptFile)
 
     req.onEvent({
@@ -323,6 +323,18 @@ export class AntigravityProvider implements CliAgentProvider {
             : unparsedLines.length > 0
               ? unparsedLines.join('\n')
               : undefined)
+        if (parseCtx.structuredOutput !== undefined) {
+          structuredOutput = parseCtx.structuredOutput
+          if (!text) {
+            text =
+              typeof structuredOutput === 'string'
+                ? structuredOutput
+                : JSON.stringify(structuredOutput)
+          }
+        } else if (req.jsonSchema && text && !error) {
+          const extracted = extractJsonCandidate(text)
+          structuredOutput = extracted !== undefined ? extracted : text
+        }
       }
 
       if (!error && code !== 0) {

@@ -1060,6 +1060,13 @@ function verifyOpenCodeModelSubscription(detection, modelId) {
     };
   }
   const prefix = modelId.split("/")[0].toLowerCase();
+  const modelLeaf = modelId.slice(prefix.length + 1).toLowerCase();
+  if (prefix === "opencode" && (modelLeaf.endsWith("-free") || modelLeaf === "big-pickle")) {
+    return {
+      allowed: true,
+      reason: `Verified built-in free OpenCode model '${modelId}' (zero API-key billing).`
+    };
+  }
   const providers = detection.openCodeProviders ?? [];
   if (providers.length === 0) {
     if (prefix === "opencode-go" || prefix === "github-copilot") {
@@ -1398,6 +1405,9 @@ function parseAntigravityStreamJsonLine(line, ctx) {
         if (typeof result.model === "string" && result.model) {
           ctx.reportedModel = result.model;
         }
+        if (result.structured_output !== void 0) {
+          ctx.structuredOutput = result.structured_output;
+        }
       }
       const events = [];
       const status = typeof result.status === "string" ? result.status : "";
@@ -1457,7 +1467,7 @@ var CAPABILITIES = {
   abortSignal: true
 };
 function buildAntigravityArgs(req, promptFile) {
-  const isJsonMode = req.outputMode === "json" || !!req.jsonSchema;
+  const isJsonMode = req.outputMode === "json";
   const mode = req.mode ?? "read-only";
   const args = [
     "--output-format",
@@ -1584,7 +1594,7 @@ ${req.prompt}` : req.prompt;
     });
     const promptFile = join(privateTmpDir, "prompt.txt");
     await writeFile(promptFile, composedPrompt, { encoding: "utf-8", mode: 384 });
-    const isJsonMode = req.outputMode === "json" || !!req.jsonSchema;
+    const isJsonMode = req.outputMode === "json";
     const args = buildAntigravityArgs(req, promptFile);
     req.onEvent({
       kind: "session-start",
@@ -1702,6 +1712,15 @@ ${req.prompt}` : req.prompt;
         reportedModel = parseCtx.reportedModel;
         error = parseCtx.error;
         text = parseCtx.finalText ?? (parseCtx.deltaTexts.length > 0 ? parseCtx.deltaTexts.join("") : unparsedLines.length > 0 ? unparsedLines.join("\n") : void 0);
+        if (parseCtx.structuredOutput !== void 0) {
+          structuredOutput = parseCtx.structuredOutput;
+          if (!text) {
+            text = typeof structuredOutput === "string" ? structuredOutput : JSON.stringify(structuredOutput);
+          }
+        } else if (req.jsonSchema && text && !error) {
+          const extracted = extractJsonCandidate(text);
+          structuredOutput = extracted !== void 0 ? extracted : text;
+        }
       }
       if (!error && code !== 0) {
         const msg = rawStderr.trim() || `Antigravity CLI exited with code ${code}`;
@@ -1855,6 +1874,15 @@ function parseClaudeStreamJsonLine(line, ctx) {
       const events = [];
       const text = extractText(evt.result ?? evt.message ?? evt.content ?? evt.text);
       const isErr = evt.is_error === true || typeof evt.subtype === "string" && evt.subtype !== "success";
+      if (ctx) {
+        if (evt.structured_output !== void 0) {
+          ctx.structuredOutput = evt.structured_output;
+        }
+        if (!ctx.reportedModel && evt.modelUsage && typeof evt.modelUsage === "object") {
+          const models = Object.keys(evt.modelUsage);
+          if (models.length > 0) ctx.reportedModel = models[0];
+        }
+      }
       if (text && !isErr && ctx) {
         ctx.finalText = text;
       }
@@ -2009,7 +2037,7 @@ function prepareClaudeJsonSchema(rawSchema) {
   return schema;
 }
 function buildClaudeArgs(req, opts) {
-  const isJsonMode = req.outputMode === "json" || !!req.jsonSchema;
+  const isJsonMode = req.outputMode === "json";
   const mode = req.mode ?? "read-only";
   const args = [
     "--print",
@@ -2025,7 +2053,7 @@ function buildClaudeArgs(req, opts) {
       "--allowedTools",
       tools,
       "--permission-mode",
-      opts?.permissionModeOverride ?? "plan",
+      opts?.permissionModeOverride ?? "dontAsk",
       "--strict-mcp-config"
     );
   } else {
@@ -2139,7 +2167,7 @@ var ClaudeCodeProvider = class {
       });
       return { exitCode: -1, durationMs: Date.now() - started, error: error2 };
     }
-    const isJsonMode = req.outputMode === "json" || !!req.jsonSchema;
+    const isJsonMode = req.outputMode === "json";
     const args = buildClaudeArgs(req, { permissionModeOverride });
     req.onEvent({ kind: "session-start", provider: "claude-code", model: req.model, cwd: req.cwd });
     let unparseableHits = 0;
@@ -2247,6 +2275,15 @@ var ClaudeCodeProvider = class {
       reportedModel = parseCtx.reportedModel;
       error = parseCtx.error;
       text = parseCtx.finalText ?? (parseCtx.assistantChunks.length > 0 ? parseCtx.assistantChunks.join("\n") : fallbackLines.length > 0 ? fallbackLines.join("\n") : void 0);
+      if (parseCtx.structuredOutput !== void 0) {
+        structuredOutput = parseCtx.structuredOutput;
+        if (!text) {
+          text = typeof structuredOutput === "string" ? structuredOutput : JSON.stringify(structuredOutput);
+        }
+      } else if (req.jsonSchema && text && !error) {
+        const extracted = extractJsonCandidate(text);
+        structuredOutput = extracted !== void 0 ? extracted : text;
+      }
     }
     if ((req.mode ?? "read-only") === "read-only" && !permissionModeOverride && !timedOut && !req.signal.aborted && !text && structuredOutput === void 0 && /permission.*plan|plan mode/i.test(`${error?.message ?? ""}
 ${rawStderr}`)) {
