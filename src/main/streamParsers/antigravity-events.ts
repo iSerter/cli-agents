@@ -1,4 +1,4 @@
-import type { CliEvent } from '../../common/types'
+import type { CliEvent, CliRunError } from '../../common/types'
 
 export interface ParseOutcome {
   events: CliEvent[]
@@ -10,10 +10,30 @@ export interface ParseOutcome {
 
 export interface AntigravityParseContext {
   toolNames: Map<string, string>
+  conversationId?: string
+  reportedModel?: string
+  finalText?: string
+  deltaTexts: string[]
+  error?: CliRunError
 }
 
 export function createAntigravityParseContext(): AntigravityParseContext {
-  return { toolNames: new Map() }
+  return { toolNames: new Map(), deltaTexts: [] }
+}
+
+const AGY_QUOTA_TEXT =
+  /usage limit|rate limit|quota|too many requests|resource_exhausted|429|credits exhausted/i
+const AGY_AUTH_TEXT =
+  /not signed in|not logged in|please sign in|unauthenticated|unauthorized|401|login required|oauth.*expired/i
+
+export function classifyAntigravityError(message: string): CliRunError {
+  if (AGY_QUOTA_TEXT.test(message)) {
+    return { code: 'quota-exceeded', message }
+  }
+  if (AGY_AUTH_TEXT.test(message)) {
+    return { code: 'provider-not-authenticated', message }
+  }
+  return { code: 'unknown', message }
 }
 
 let _counter = 0
@@ -26,14 +46,6 @@ function numOrUndef(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined
 }
 
-/**
- * Parse an NDJSON line emitted by Antigravity CLI (`agy -p ... --output-format stream-json`).
- *
- * Antigravity CLI emits structured event envelopes such as:
- * - `{"event":"init", ...}`
- * - `{"event":"step_update", "step_update": {"step_type":"tool"|"agent_response"|"thinking"|"user_input", "state":"ACTIVE"|"DONE", ...}}`
- * - `{"event":"result", "result": {"status":"SUCCESS"|"ERROR", "response":"...", "usage":{...}}}`
- */
 export function parseAntigravityStreamJsonLine(
   line: string,
   ctx?: AntigravityParseContext
@@ -53,14 +65,24 @@ export function parseAntigravityStreamJsonLine(
   }
 
   const obj = payload as Record<string, unknown>
+  if (ctx) {
+    if (typeof obj.conversation_id === 'string' && obj.conversation_id) {
+      ctx.conversationId = obj.conversation_id
+    }
+    if (typeof obj.model === 'string' && obj.model) {
+      ctx.reportedModel = obj.model
+    }
+  }
 
   // Top-level error object
   if (typeof obj.error === 'string') {
+    const classified = classifyAntigravityError(obj.error)
+    if (ctx) ctx.error = classified
     return {
       events: [
         {
           kind: 'error',
-          code: 'unknown',
+          code: classified.code,
           message: obj.error,
           recoverable: false
         }
@@ -72,7 +94,11 @@ export function parseAntigravityStreamJsonLine(
 
   switch (eventType) {
     case 'init': {
-      // Session init metadata
+      const initObj = obj.init as Record<string, unknown> | undefined
+      if (ctx && initObj && typeof initObj === 'object') {
+        if (typeof initObj.conversation_id === 'string') ctx.conversationId = initObj.conversation_id
+        if (typeof initObj.model === 'string') ctx.reportedModel = initObj.model
+      }
       return { events: [] }
     }
 
@@ -85,6 +111,10 @@ export function parseAntigravityStreamJsonLine(
       const stepType = typeof stepUpdate.step_type === 'string' ? stepUpdate.step_type : ''
       const state = typeof stepUpdate.state === 'string' ? stepUpdate.state : ''
       const conversationId = String(stepUpdate.conversation_id ?? '')
+      if (ctx && conversationId) ctx.conversationId = conversationId
+      if (ctx && typeof stepUpdate.model === 'string' && stepUpdate.model) {
+        ctx.reportedModel = stepUpdate.model
+      }
       const stepIndex = stepUpdate.step_index ?? generateId()
       const stepKey = `${conversationId}:${stepIndex}`
 
@@ -125,6 +155,7 @@ export function parseAntigravityStreamJsonLine(
             : ''
 
         if (textDelta) {
+          ctx?.deltaTexts.push(textDelta)
           events.push({
             kind: 'message',
             role: 'assistant',
@@ -158,7 +189,6 @@ export function parseAntigravityStreamJsonLine(
           })
         }
       } else if (stepType === 'user_input') {
-        // Echo of user input / turn start
         return { events: [] }
       }
 
@@ -171,6 +201,15 @@ export function parseAntigravityStreamJsonLine(
         return { events: [] }
       }
 
+      if (ctx) {
+        if (typeof result.conversation_id === 'string' && result.conversation_id) {
+          ctx.conversationId = result.conversation_id
+        }
+        if (typeof result.model === 'string' && result.model) {
+          ctx.reportedModel = result.model
+        }
+      }
+
       const events: CliEvent[] = []
       const status = typeof result.status === 'string' ? result.status : ''
       const responseText = typeof result.response === 'string'
@@ -178,6 +217,11 @@ export function parseAntigravityStreamJsonLine(
         : typeof result.text === 'string'
           ? result.text
           : ''
+
+      const isFailed = Boolean(status && status !== 'SUCCESS')
+      if (responseText && !isFailed && ctx) {
+        ctx.finalText = responseText
+      }
 
       if (responseText) {
         events.push({
@@ -189,15 +233,17 @@ export function parseAntigravityStreamJsonLine(
         })
       }
 
-      if (status && status !== 'SUCCESS') {
+      if (isFailed) {
         const errorMsg = typeof result.error_message === 'string'
           ? result.error_message
           : typeof result.error === 'string'
             ? result.error
             : responseText || `Antigravity run completed with status: ${status}`
+        const classified = classifyAntigravityError(errorMsg)
+        if (ctx) ctx.error = classified
         events.push({
           kind: 'error',
-          code: 'unknown',
+          code: classified.code,
           message: errorMsg,
           recoverable: false
         })

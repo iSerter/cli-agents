@@ -1,17 +1,28 @@
-import { randomUUID } from 'crypto'
-import { unlink, writeFile } from 'fs/promises'
-import { tmpdir } from 'os'
-import { join } from 'path'
+import { randomUUID } from 'node:crypto'
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { extractJsonCandidate } from '../../common/json-extract'
 import type {
   CliAgentProvider,
   CliCapabilities,
+  CliRunError,
   CliRunRequest,
   CliRunResult,
-  DetectionResult
+  DetectionResult,
+  ManagedCliRun
 } from '../../common/types'
-import { isVersionAtLeast, probeVersion, whichBinary } from '../detection'
-import { ProcessManager } from '../processManager'
 import {
+  isVersionAtLeast,
+  probeAntigravityAuth,
+  probeVersion,
+  whichBinary
+} from '../detection'
+import { resolveModelMetadata } from '../modelFamily'
+import { ProcessManager } from '../processManager'
+import { runWithSchemaValidationAndRepair } from '../schemaValidator'
+import {
+  classifyAntigravityError,
   createAntigravityParseContext,
   parseAntigravityStreamJsonLine
 } from '../streamParsers/antigravity-events'
@@ -20,12 +31,43 @@ const MINIMUM_VERSION = '1.0.0'
 const BINARY = 'agy'
 const DOCS_URL = 'https://antigravity.google/docs'
 const INSTALL_URL = 'https://antigravity.google/docs/cli/reference'
-const INSTALL_HINT = `Install Antigravity CLI from ${DOCS_URL} and run \`agy\` to authenticate.`
+const INSTALL_HINT = `Install Antigravity CLI from ${DOCS_URL} and run \`agy login\` to authenticate.`
 
 const CAPABILITIES: CliCapabilities = {
   mcp: true,
   streamJson: true,
   abortSignal: true
+}
+
+export function buildAntigravityArgs(req: CliRunRequest, promptFile: string): string[] {
+  const isJsonMode = req.outputMode === 'json' || !!req.jsonSchema
+  const mode = req.mode ?? 'read-only'
+  const args: string[] = [
+    '--output-format',
+    isJsonMode ? 'json' : 'stream-json',
+    '--no-server',
+    '--disable-slash-commands'
+  ]
+
+  if (mode === 'read-only') {
+    args.push('--mode', 'plan', '--sandbox')
+  } else {
+    if (req.dangerousSkipPermissions) {
+      args.push('--mode', 'auto', '--dangerously-skip-permissions')
+    } else {
+      args.push('--mode', 'accept-edits', '--sandbox')
+    }
+  }
+
+  if (req.jsonSchema) {
+    args.push('--json-schema', JSON.stringify(req.jsonSchema))
+  }
+  if (req.model) args.push('--model', req.model)
+  if (req.effort) args.push('--effort', req.effort)
+  if (req.resumeSessionId) args.push('--resume', req.resumeSessionId)
+
+  args.push('-p', `Please read and follow the instructions in ${promptFile}`)
+  return args
 }
 
 export class AntigravityProvider implements CliAgentProvider {
@@ -46,24 +88,53 @@ export class AntigravityProvider implements CliAgentProvider {
         minimumVersion: MINIMUM_VERSION
       }
     }
-    const probe = await probeVersion({ binary })
+    const [probe, auth] = await Promise.all([
+      probeVersion({ binary }),
+      probeAntigravityAuth(binary)
+    ])
     const versionTooOld = !isVersionAtLeast(probe.version, MINIMUM_VERSION)
     return {
       installed: true,
       version: probe.version,
       binaryPath: binary,
-      authStatus: 'unknown',
+      ...auth,
       versionTooOld,
       minimumVersion: MINIMUM_VERSION,
       installHint: versionTooOld
         ? `Antigravity CLI ${probe.version ?? 'unknown'} is older than ${MINIMUM_VERSION}. Update and retry.`
-        : undefined,
+        : auth.authStatus === 'missing'
+          ? 'Run `agy login` to sign in with your Google subscription.'
+          : undefined,
       docsUrl: DOCS_URL,
       installUrl: INSTALL_URL
     }
   }
 
+  startRun(req: CliRunRequest): ManagedCliRun {
+    const runId = randomUUID()
+    const runAbort = new AbortController()
+    const onParentAbort = (): void => runAbort.abort()
+    if (req.signal.aborted) runAbort.abort()
+    else req.signal.addEventListener('abort', onParentAbort, { once: true })
+
+    const result = this.run({ ...req, signal: runAbort.signal }).finally(() => {
+      req.signal.removeEventListener('abort', onParentAbort)
+    })
+
+    return {
+      runId,
+      result,
+      cancel: async () => {
+        runAbort.abort()
+      }
+    }
+  }
+
   async run(req: CliRunRequest): Promise<CliRunResult> {
+    return runWithSchemaValidationAndRepair((r) => this.executeOnce(r), req, true)
+  }
+
+  private async executeOnce(req: CliRunRequest): Promise<CliRunResult> {
     const started = Date.now()
     const detection = await this.detect()
     if (!detection.installed || !detection.binaryPath) {
@@ -86,28 +157,32 @@ export class AntigravityProvider implements CliAgentProvider {
       })
       return { exitCode: -1, durationMs: Date.now() - started }
     }
+    if (detection.authStatus === 'missing') {
+      const error: CliRunError = {
+        code: 'provider-not-authenticated',
+        message: detection.authDetail ?? 'Antigravity CLI is not signed in. Run `agy login`.'
+      }
+      req.onEvent({
+        kind: 'error',
+        code: error.code,
+        message: error.message,
+        recoverable: false,
+        hint: 'Run `agy login` to sign in.'
+      })
+      return { exitCode: -1, durationMs: Date.now() - started, error }
+    }
 
     const composedPrompt = req.systemPrompt
       ? `${req.systemPrompt}\n\n---\n\n${req.prompt}`
       : req.prompt
 
-    const promptFile = join(tmpdir(), `agy-prompt-${Date.now()}-${randomUUID()}.txt`)
-    await writeFile(promptFile, composedPrompt, 'utf-8')
+    const privateTmpDir = await mkdtemp(join(tmpdir(), 'cli-agents-agy-'))
+    await chmod(privateTmpDir, 0o700).catch(() => {})
+    const promptFile = join(privateTmpDir, 'prompt.txt')
+    await writeFile(promptFile, composedPrompt, { encoding: 'utf-8', mode: 0o600 })
 
     const isJsonMode = req.outputMode === 'json' || !!req.jsonSchema
-    const args: string[] = [
-      '--output-format',
-      isJsonMode ? 'json' : 'stream-json',
-      '--dangerously-skip-permissions'
-    ]
-    if (req.jsonSchema) {
-      args.push('--json-schema', JSON.stringify(req.jsonSchema))
-    }
-    if (req.model) args.push('--model', req.model)
-    // Antigravity has no reasoning-effort flag, so `req.effort` is ignored.
-
-    // Pass prompt with -p at the end
-    args.push('-p', `Please read and follow the instructions in ${promptFile}`)
+    const args = buildAntigravityArgs(req, promptFile)
 
     req.onEvent({
       kind: 'session-start',
@@ -119,7 +194,13 @@ export class AntigravityProvider implements CliAgentProvider {
     let tokensIn = 0
     let tokensOut = 0
     let structuredOutput: any
+    let text: string | undefined
+    let error: CliRunError | undefined
+    let sessionId: string | undefined
+    let reportedModel: string | undefined
     let rawStdout = ''
+    let rawStderr = ''
+    const unparsedLines: string[] = []
     const parseCtx = createAntigravityParseContext()
 
     const managed = this.procs.spawn(
@@ -136,9 +217,11 @@ export class AntigravityProvider implements CliAgentProvider {
             rawStdout += line + '\n'
             return
           }
+          rawStdout += line + '\n'
           const parsed = parseAntigravityStreamJsonLine(line, parseCtx)
           if (parsed.unparseable) {
             if (line.trim()) {
+              unparsedLines.push(line)
               req.onEvent({ kind: 'message', role: 'assistant', text: line, markdown: false })
             }
             return
@@ -153,6 +236,7 @@ export class AntigravityProvider implements CliAgentProvider {
         },
         onStderrLine: (line) => {
           if (!line.trim()) return
+          rawStderr += line + '\n'
           req.onEvent({ kind: 'message', role: 'system', text: line, markdown: false })
         },
         onSpawnError: (err) => {
@@ -166,52 +250,117 @@ export class AntigravityProvider implements CliAgentProvider {
       }
     )
 
-    // Stdin is not needed for print mode, close it immediately to prevent hanging.
     managed.child.stdin.end()
 
     try {
-      const { code } = await managed.exit
+      const { code, timedOut } = await managed.exit
       const durationMs = Date.now() - started
 
       if (isJsonMode && rawStdout.trim()) {
         try {
           const json = JSON.parse(rawStdout.trim())
-          if (json.structured_output !== undefined) {
-            structuredOutput = json.structured_output
-          } else if (json.response) {
-            // Extract from markdown json fenced block or raw json string
-            const match = json.response.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
-            const candidateStr = match ? match[1].trim() : json.response.trim()
-            try {
-              structuredOutput = JSON.parse(candidateStr)
-            } catch {
-              structuredOutput = candidateStr
+          const root = json.result && typeof json.result === 'object' ? json.result : json
+          if (typeof root.conversation_id === 'string') sessionId = root.conversation_id
+          else if (typeof json.conversation_id === 'string') sessionId = json.conversation_id
+          if (typeof root.model === 'string') reportedModel = root.model
+          else if (typeof json.model === 'string') reportedModel = json.model
+
+          const status = typeof root.status === 'string' ? root.status : ''
+          if (status && status !== 'SUCCESS') {
+            const errText =
+              typeof root.error_message === 'string'
+                ? root.error_message
+                : typeof root.error === 'string'
+                  ? root.error
+                  : typeof json.error === 'string'
+                    ? json.error
+                    : `Antigravity run completed with status: ${status}`
+            error = classifyAntigravityError(errText)
+          } else if (typeof json.error === 'string') {
+            error = classifyAntigravityError(json.error)
+          }
+
+          if (!error) {
+            if (typeof root.response === 'string') text = root.response
+            else if (typeof json.response === 'string') text = json.response
+
+            if (root.structured_output !== undefined) {
+              structuredOutput = root.structured_output
+            } else if (json.structured_output !== undefined) {
+              structuredOutput = json.structured_output
+            } else if (text) {
+              const extracted = extractJsonCandidate(text)
+              structuredOutput = extracted !== undefined ? extracted : text
             }
           }
-          if (json.usage) {
-            tokensIn = json.usage.input_tokens ?? 0
-            tokensOut = json.usage.output_tokens ?? 0
+
+          const usage = root.usage ?? json.usage
+          if (usage) {
+            tokensIn = usage.input_tokens ?? 0
+            tokensOut = usage.output_tokens ?? 0
           }
         } catch {
-          // Output was not single JSON
+          // If CLI printed NDJSON lines even in json mode, salvage via stream parser.
+          for (const ln of rawStdout.split(/\r?\n/)) {
+            parseAntigravityStreamJsonLine(ln, parseCtx)
+          }
+          sessionId = parseCtx.conversationId
+          reportedModel = parseCtx.reportedModel
+          error = parseCtx.error
+          text = parseCtx.finalText ?? (parseCtx.deltaTexts.join('') || undefined)
+          if (text && !error) {
+            structuredOutput = extractJsonCandidate(text) ?? text
+          }
         }
+      } else if (!isJsonMode) {
+        sessionId = parseCtx.conversationId
+        reportedModel = parseCtx.reportedModel
+        error = parseCtx.error
+        text =
+          parseCtx.finalText ??
+          (parseCtx.deltaTexts.length > 0
+            ? parseCtx.deltaTexts.join('')
+            : unparsedLines.length > 0
+              ? unparsedLines.join('\n')
+              : undefined)
       }
 
-      req.onEvent({ kind: 'session-end', durationMs, ok: code === 0 })
+      if (!error && code !== 0) {
+        const msg = rawStderr.trim() || `Antigravity CLI exited with code ${code}`
+        error = classifyAntigravityError(msg)
+      }
+
+      if (timedOut) {
+        const limitSec = Math.round((req.timeoutMs ?? 10 * 60 * 1000) / 1000)
+        error = {
+          code: 'cancelled',
+          message: `Antigravity CLI session timed out after ${limitSec}s${error ? ` (${error.message})` : ''}`
+        }
+        structuredOutput = undefined
+      }
+
+      const modelMeta = resolveModelMetadata('antigravity', req.model, reportedModel)
+
+      req.onEvent({ kind: 'session-end', durationMs, ok: code === 0 && !timedOut && !error })
       return {
         exitCode: code ?? -1,
         durationMs,
         tokensIn: tokensIn || undefined,
         tokensOut: tokensOut || undefined,
+        ...(text !== undefined ? { text } : {}),
         structuredOutput,
-        rawOutput: rawStdout
+        rawOutput: rawStdout,
+        ...modelMeta,
+        ...(error ? { error } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(timedOut ? { timedOut } : {})
       }
     } finally {
-      await unlink(promptFile).catch(() => {})
+      await rm(privateTmpDir, { recursive: true, force: true }).catch(() => {})
     }
   }
 
   async cancel(): Promise<void> {
-    await this.procs.cancelCurrent()
+    await this.procs.cancelAll()
   }
 }

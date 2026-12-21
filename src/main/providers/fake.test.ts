@@ -46,11 +46,17 @@ describe('FakeProvider', () => {
     fs.rmSync(dir, { recursive: true, force: true })
   })
 
-  it('writes scripted files into the working directory for agentic stages', async () => {
+  it('blocks writeFiles by default in read-only mode and writes files in write mode', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-agents-fake-files-'))
+    const blocked = new FakeProvider([{ output: 'done', writeFiles: { 'index.html': '<h1>hi</h1>' } }])
+    const blockedRes = await blocked.run({ ...req(), cwd: dir })
+    expect(blockedRes.error?.code).toBe('file-write-blocked')
+    expect(fs.existsSync(path.join(dir, 'index.html'))).toBe(false)
+
     const fake = new FakeProvider([{ output: 'done', writeFiles: { 'index.html': '<h1>hi</h1>', 'sub/note.txt': 'x' } }])
-    const res = await fake.run({ ...req(), cwd: dir })
+    const res = await fake.run({ ...req(), cwd: dir, mode: 'write' })
     expect(res.structuredOutput).toBe('done')
+    expect(res.text).toBe('done')
     expect(fs.readFileSync(path.join(dir, 'index.html'), 'utf-8')).toBe('<h1>hi</h1>')
     expect(fs.readFileSync(path.join(dir, 'sub/note.txt'), 'utf-8')).toBe('x')
     fs.rmSync(dir, { recursive: true, force: true })

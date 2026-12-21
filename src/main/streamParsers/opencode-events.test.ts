@@ -134,6 +134,7 @@ describe('parseOpenCodeJsonLine', () => {
     expect(ctx.error?.code).toBe('unknown')
     expect(events[0]).toMatchObject({ kind: 'error', message: 'boom' })
     expect(classifyOpenCodeError('You have hit your weekly limit').code).toBe('quota-exceeded')
+    expect(classifyOpenCodeError('This API key has expired. Create a new API key in OpenCode Console.').code).toBe('provider-not-authenticated')
     expect(classifyOpenCodeError('boom').code).toBe('unknown')
   })
 

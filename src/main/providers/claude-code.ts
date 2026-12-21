@@ -1,17 +1,22 @@
+import { randomUUID } from 'node:crypto'
 import type {
   CliAgentProvider,
   CliCapabilities,
   CliRunError,
   CliRunRequest,
   CliRunResult,
-  DetectionResult
+  DetectionResult,
+  ManagedCliRun
 } from '../../common/types'
 import {
   isVersionAtLeast,
+  probeClaudeAuth,
   probeVersion,
   whichBinary
 } from '../detection'
+import { resolveModelMetadata } from '../modelFamily'
 import { ProcessManager } from '../processManager'
+import { runWithSchemaValidationAndRepair } from '../schemaValidator'
 import {
   createStreamParseContext,
   parseClaudeStreamJsonLine
@@ -30,12 +35,61 @@ const CAPABILITIES: CliCapabilities = {
   abortSignal: true
 }
 
+const READ_ONLY_TOOLS = ['Read', 'Glob', 'Grep']
+
 export function prepareClaudeJsonSchema(rawSchema: Record<string, any>): Record<string, any> {
   const schema = { ...rawSchema }
   if (schema.$schema && typeof schema.$schema === 'string' && schema.$schema.includes('2020-12')) {
     schema.$schema = 'http://json-schema.org/draft-07/schema#'
   }
   return schema
+}
+
+export function buildClaudeArgs(
+  req: CliRunRequest,
+  opts?: { permissionModeOverride?: string }
+): string[] {
+  const isJsonMode = req.outputMode === 'json' || !!req.jsonSchema
+  const mode = req.mode ?? 'read-only'
+  const args = [
+    '--print',
+    '--output-format',
+    isJsonMode ? 'json' : 'stream-json',
+    '--verbose'
+  ]
+
+  if (mode === 'read-only') {
+    const tools = (req.allowedTools && req.allowedTools.length > 0 ? req.allowedTools : READ_ONLY_TOOLS).join(',')
+    args.push(
+      '--tools',
+      tools,
+      '--allowedTools',
+      tools,
+      '--permission-mode',
+      opts?.permissionModeOverride ?? 'plan',
+      '--strict-mcp-config'
+    )
+  } else {
+    if (req.dangerousSkipPermissions) {
+      args.push('--dangerously-skip-permissions')
+    } else {
+      args.push('--permission-mode', opts?.permissionModeOverride ?? 'acceptEdits')
+    }
+    if (req.allowedTools && req.allowedTools.length > 0) {
+      args.push('--allowedTools', req.allowedTools.join(','))
+    }
+  }
+
+  if (req.jsonSchema) {
+    const schema = prepareClaudeJsonSchema(req.jsonSchema)
+    args.push('--json-schema', JSON.stringify(schema))
+  }
+  if (req.resumeSessionId) args.push('--resume', req.resumeSessionId)
+  if (req.model) args.push('--model', req.model)
+  if (req.effort) args.push('--effort', req.effort)
+  if (req.systemPrompt) args.push('--system-prompt', req.systemPrompt)
+
+  return args
 }
 
 export class ClaudeCodeProvider implements CliAgentProvider {
@@ -56,24 +110,56 @@ export class ClaudeCodeProvider implements CliAgentProvider {
         minimumVersion: MINIMUM_VERSION
       }
     }
-    const probe = await probeVersion({ binary })
+    const [probe, auth] = await Promise.all([
+      probeVersion({ binary }),
+      probeClaudeAuth(binary)
+    ])
     const versionTooOld = !isVersionAtLeast(probe.version, MINIMUM_VERSION)
     return {
       installed: true,
       version: probe.version,
       binaryPath: binary,
-      authStatus: 'unknown',
+      ...auth,
       versionTooOld,
       minimumVersion: MINIMUM_VERSION,
       installHint: versionTooOld
         ? `Claude Code ${probe.version ?? 'unknown'} is older than ${MINIMUM_VERSION}. Run \`npm install -g @anthropic-ai/claude-code\` to upgrade.`
-        : undefined,
+        : auth.authStatus === 'missing'
+          ? 'Run `claude login` to sign in with your Claude subscription.'
+          : undefined,
       docsUrl: DOCS_URL,
       installUrl: INSTALL_URL
     }
   }
 
+  startRun(req: CliRunRequest): ManagedCliRun {
+    const runId = randomUUID()
+    const runAbort = new AbortController()
+    const onParentAbort = (): void => runAbort.abort()
+    if (req.signal.aborted) runAbort.abort()
+    else req.signal.addEventListener('abort', onParentAbort, { once: true })
+
+    const result = this.run({ ...req, signal: runAbort.signal }).finally(() => {
+      req.signal.removeEventListener('abort', onParentAbort)
+    })
+
+    return {
+      runId,
+      result,
+      cancel: async () => {
+        runAbort.abort()
+      }
+    }
+  }
+
   async run(req: CliRunRequest): Promise<CliRunResult> {
+    return runWithSchemaValidationAndRepair((r) => this.executeOnce(r), req, true)
+  }
+
+  private async executeOnce(
+    req: CliRunRequest,
+    permissionModeOverride?: string
+  ): Promise<CliRunResult> {
     const started = Date.now()
     const detection = await this.detect()
     if (!detection.installed || !detection.binaryPath) {
@@ -96,28 +182,23 @@ export class ClaudeCodeProvider implements CliAgentProvider {
       })
       return { exitCode: -1, durationMs: Date.now() - started }
     }
+    if (detection.authStatus === 'missing') {
+      const error: CliRunError = {
+        code: 'provider-not-authenticated',
+        message: detection.authDetail ?? 'Claude Code is not signed in. Run `claude login`.'
+      }
+      req.onEvent({
+        kind: 'error',
+        code: error.code,
+        message: error.message,
+        recoverable: false,
+        hint: 'Run `claude login` to sign in.'
+      })
+      return { exitCode: -1, durationMs: Date.now() - started, error }
+    }
 
     const isJsonMode = req.outputMode === 'json' || !!req.jsonSchema
-    const args = [
-      '--print',
-      '--output-format',
-      isJsonMode ? 'json' : 'stream-json',
-      '--verbose',
-    ]
-    if (req.dangerousSkipPermissions || !isJsonMode) {
-      args.push('--dangerously-skip-permissions')
-    }
-    if (req.allowedTools && req.allowedTools.length > 0) {
-      args.push('--allowedTools', req.allowedTools.join(','))
-    }
-    if (req.jsonSchema) {
-      const schema = prepareClaudeJsonSchema(req.jsonSchema)
-      args.push('--json-schema', JSON.stringify(schema))
-    }
-    if (req.resumeSessionId) args.push('--resume', req.resumeSessionId)
-    if (req.model) args.push('--model', req.model)
-    if (req.effort) args.push('--effort', req.effort)
-    if (req.systemPrompt) args.push('--system-prompt', req.systemPrompt)
+    const args = buildClaudeArgs(req, { permissionModeOverride })
 
     req.onEvent({ kind: 'session-start', provider: 'claude-code', model: req.model, cwd: req.cwd })
 
@@ -128,9 +209,13 @@ export class ClaudeCodeProvider implements CliAgentProvider {
     let tokensOut = 0
     let costUsd: number | undefined
     let structuredOutput: any
+    let text: string | undefined
     let error: CliRunError | undefined
     let sessionId: string | undefined
+    let reportedModel: string | undefined
     let rawStdout = ''
+    let rawStderr = ''
+    const fallbackLines: string[] = []
     const parseCtx = createStreamParseContext()
 
     const managed = this.procs.spawn(
@@ -149,8 +234,6 @@ export class ClaudeCodeProvider implements CliAgentProvider {
           }
           const parsed = parseClaudeStreamJsonLine(line, parseCtx)
           if (parsed.unknownType) {
-            // Valid JSON we don't model. Note it once and move on — echoing
-            // the raw line would splice protocol noise into the artifact.
             if (!warnedSchemaDrift) {
               warnedSchemaDrift = true
               req.onEvent({
@@ -164,9 +247,8 @@ export class ClaudeCodeProvider implements CliAgentProvider {
             return
           }
           if (parsed.unparseable) {
-            // Not JSON at all — the CLI isn't speaking stream-json, so raw
-            // text is the only output we can salvage.
             unparseableHits += 1
+            fallbackLines.push(line)
             if (!warnedFallback && unparseableHits >= 3) {
               warnedFallback = true
               req.onEvent({
@@ -186,12 +268,14 @@ export class ClaudeCodeProvider implements CliAgentProvider {
             if (ev.kind === 'cost') {
               if (ev.tokensIn) tokensIn += ev.tokensIn
               if (ev.tokensOut) tokensOut += ev.tokensOut
+              if (ev.usd !== undefined) costUsd = ev.usd
             }
             req.onEvent(ev)
           }
         },
         onStderrLine: (line) => {
           if (!line.trim()) return
+          rawStderr += line + '\n'
           req.onEvent({ kind: 'message', role: 'system', text: line, markdown: false })
         },
         onSpawnError: (err) => {
@@ -205,7 +289,6 @@ export class ClaudeCodeProvider implements CliAgentProvider {
       }
     )
 
-    // Pipe the user prompt via stdin so we don't run into argv length limits.
     try {
       managed.child.stdin.write(req.prompt)
       managed.child.stdin.end()
@@ -219,31 +302,73 @@ export class ClaudeCodeProvider implements CliAgentProvider {
     if (isJsonMode && rawStdout.trim()) {
       const parsed = parseClaudeJsonOutput(rawStdout)
       structuredOutput = parsed.structuredOutput
+      text =
+        parsed.rawResultText ??
+        (parsed.structuredOutput !== undefined
+          ? typeof parsed.structuredOutput === 'string'
+            ? parsed.structuredOutput
+            : JSON.stringify(parsed.structuredOutput)
+          : undefined)
       error = parsed.error
       sessionId = parsed.sessionId
+      reportedModel = parsed.reportedModel
       if (parsed.costUsd !== undefined) costUsd = parsed.costUsd
       if (parsed.tokensIn !== undefined) tokensIn = parsed.tokensIn
       if (parsed.tokensOut !== undefined) tokensOut = parsed.tokensOut
+    } else if (!isJsonMode) {
+      sessionId = parseCtx.sessionId
+      reportedModel = parseCtx.reportedModel
+      error = parseCtx.error
+      text =
+        parseCtx.finalText ??
+        (parseCtx.assistantChunks.length > 0
+          ? parseCtx.assistantChunks.join('\n')
+          : fallbackLines.length > 0
+            ? fallbackLines.join('\n')
+            : undefined)
+    }
+
+    // L1 fallback: if `--permission-mode plan` restricted output without any answer
+    // in read-only mode, retry once with `--permission-mode dontAsk` while keeping
+    // `--tools Read,Glob,Grep --strict-mcp-config` in place.
+    if (
+      (req.mode ?? 'read-only') === 'read-only' &&
+      !permissionModeOverride &&
+      !timedOut &&
+      !req.signal.aborted &&
+      !text &&
+      structuredOutput === undefined &&
+      /permission.*plan|plan mode/i.test(`${error?.message ?? ''}\n${rawStderr}`)
+    ) {
+      return this.executeOnce(req, 'dontAsk')
+    }
+
+    if (!error && code !== 0 && rawStderr.trim()) {
+      error = classifyClaudeResultError({ is_error: true, result: rawStderr.trim() })
     }
 
     if (timedOut) {
-      // The CLI reports a killed session as a bare `error_during_execution`; say why.
       const limitSec = Math.round((req.timeoutMs ?? 10 * 60 * 1000) / 1000)
       error = {
         code: 'cancelled',
         message: `Claude Code session timed out after ${limitSec}s${error ? ` (${error.message})` : ''}`
       }
+      structuredOutput = undefined
     }
 
-    req.onEvent({ kind: 'session-end', durationMs, ok: code === 0 && !timedOut })
+    const modelMeta = resolveModelMetadata('claude-code', req.model, reportedModel)
+
+    req.onEvent({ kind: 'session-end', durationMs, ok: code === 0 && !timedOut && !error })
     return {
       exitCode: code ?? -1,
       durationMs,
       tokensIn: tokensIn || undefined,
       tokensOut: tokensOut || undefined,
       costUsd,
+      ...(text !== undefined ? { text } : {}),
       structuredOutput,
       rawOutput: rawStdout,
+      ...modelMeta,
       ...(error ? { error } : {}),
       ...(sessionId ? { sessionId } : {}),
       ...(timedOut ? { timedOut } : {})
@@ -251,26 +376,24 @@ export class ClaudeCodeProvider implements CliAgentProvider {
   }
 
   async cancel(): Promise<void> {
-    await this.procs.cancelCurrent()
+    await this.procs.cancelAll()
   }
 }
 
 export interface ClaudeJsonOutput {
   structuredOutput?: any
+  rawResultText?: string
   costUsd?: number
   tokensIn?: number
   tokensOut?: number
   error?: CliRunError
   sessionId?: string
+  reportedModel?: string
 }
 
-/** Subscription session limits, weekly caps and API 429s all read as a spent quota. */
 const QUOTA_TEXT = /session limit|usage limit|weekly limit|rate limit|quota/i
+const AUTH_TEXT = /not logged in|please run `?(?:claude )?login|authentication failed|unauthorized|invalid api key|invalid oauth/i
 
-/**
- * Classifies an `is_error` result. A quota error (429, or the CLI's "You've
- * hit your session limit" text) cannot be repaired by asking again.
- */
 export function classifyClaudeResultError(json: Record<string, any>): CliRunError {
   const status = typeof json.api_error_status === 'number' ? json.api_error_status : undefined
   const text =
@@ -278,18 +401,14 @@ export function classifyClaudeResultError(json: Record<string, any>): CliRunErro
       ? json.result.trim()
       : `Claude Code session failed (${json.subtype ?? json.terminal_reason ?? 'unknown error'})`
   const quota = status === 429 || QUOTA_TEXT.test(text)
+  const unauth = !quota && (status === 401 || AUTH_TEXT.test(text))
   return {
-    code: quota ? 'quota-exceeded' : 'unknown',
+    code: quota ? 'quota-exceeded' : unauth ? 'provider-not-authenticated' : 'unknown',
     message: text,
     ...(status !== undefined ? { status } : {})
   }
 }
 
-/**
- * Reads `--print --output-format json` stdout. Without `--verbose` the CLI
- * prints one `result` object; with it, current releases print an array of
- * every event, the `result` last. Both shapes are accepted.
- */
 export function parseClaudeJsonOutput(rawStdout: string): ClaudeJsonOutput {
   let json: any
   try {
@@ -297,20 +416,38 @@ export function parseClaudeJsonOutput(rawStdout: string): ClaudeJsonOutput {
   } catch {
     return {}
   }
-  // Any event names the session; a killed run may print no result at all.
   const sessionId = Array.isArray(json)
     ? [...json].reverse().find((e) => typeof e?.session_id === 'string')?.session_id
     : typeof json?.session_id === 'string'
       ? json.session_id
       : undefined
+  const initModel = Array.isArray(json)
+    ? json.find((e) => typeof e?.model === 'string')?.model ??
+      [...json].reverse().find((e) => typeof e?.message?.model === 'string')?.message?.model
+    : undefined
+
   if (Array.isArray(json)) {
     json = [...json].reverse().find((e) => e && typeof e === 'object' && e.type === 'result')
-    if (!json) return sessionId ? { sessionId } : {}
+    if (!json) {
+      return {
+        ...(sessionId ? { sessionId } : {}),
+        ...(initModel ? { reportedModel: initModel } : {})
+      }
+    }
   }
   if (!json || typeof json !== 'object') return {}
 
-  const out: ClaudeJsonOutput = sessionId ? { sessionId } : {}
-  // On a failed session `result` holds the error text, never an answer.
+  const usageModels =
+    json.modelUsage && typeof json.modelUsage === 'object' ? Object.keys(json.modelUsage) : []
+  const reportedModel =
+    typeof json.model === 'string'
+      ? json.model
+      : initModel ?? (usageModels.length > 0 ? usageModels[0] : undefined)
+
+  const out: ClaudeJsonOutput = {
+    ...(sessionId ? { sessionId } : {}),
+    ...(reportedModel ? { reportedModel } : {})
+  }
   if (json.is_error === true) out.error = classifyClaudeResultError(json)
   if (json.structured_output !== undefined) {
     out.structuredOutput = json.structured_output

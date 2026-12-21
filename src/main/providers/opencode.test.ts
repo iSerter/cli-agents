@@ -9,6 +9,7 @@ import { OpenCodeProvider } from './opencode'
 const FAKE_OPENCODE = `#!/usr/bin/env node
 const argv = process.argv.slice(2)
 if (argv.includes('--version')) { console.log('opencode 2.0.14'); process.exit(0) }
+if (argv[0] === 'auth') { console.log('OpenCode Go     API key     stored'); process.exit(0) }
 let stdin = ''
 process.stdin.on('data', (d) => { stdin += d })
 process.stdin.on('end', () => {
@@ -67,11 +68,13 @@ describe('OpenCodeProvider.run against a stand-in CLI', () => {
     expect(res.rawOutput).toContain('"type":"text"')
   })
 
-  it('uses the default format without structured output outside JSON mode', { timeout: 15000 }, async () => {
+  it('populates result.text without structuredOutput when jsonSchema/json mode is omitted', { timeout: 15000 }, async () => {
     const res = await new OpenCodeProvider().run(request({ outputMode: undefined, jsonSchema: undefined }))
     expect(res.error).toBeUndefined()
     expect(res.structuredOutput).toBeUndefined()
-    expect(res.rawOutput).toContain('just prose')
+    expect(res.text).toContain('write the summary')
+    expect(res.text).toContain('--standalone')
+    expect(res.text).toContain('--archived')
   })
 
   it('reports a usage limit as quota-exceeded', { timeout: 15000 }, async () => {

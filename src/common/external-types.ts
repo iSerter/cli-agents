@@ -60,10 +60,14 @@ export interface ProviderStatus {
   reason?:
     | 'not-installed'
     | 'not-authenticated'
+    | 'api-key-disallowed'
     | 'version-mismatch'
     | 'ready'
   version?: string
   detail?: string
+  authMethod?: 'subscription' | 'oauth' | 'api-key' | 'none' | 'unknown'
+  subscriptionTier?: string
+  loginExpiresAt?: string
   installHint?: string
   docsUrl?: string
   installUrl?: string

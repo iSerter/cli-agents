@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import { EventEmitter } from 'events'
+import { buildSanitizedChildEnv } from './envAllowlist'
 
 export interface SpawnOptions {
   binary: string
@@ -57,24 +58,21 @@ export interface SpawnHandlers {
 }
 
 /**
- * Manages one long-running CLI subprocess: line-buffered stream parsing,
- * abort signal propagation, and a graceful termination ladder so cancel
- * never leaves a zombie behind.
- *
- * Caller is responsible for translating stream chunks → AgentEvents.
+ * Manages concurrent CLI subprocesses: sanitized environment allowlist (L2),
+ * POSIX process-group isolation + `-pgid` termination ladder (L6), line-buffered
+ * stream parsing, and independent per-run cancellation handles.
  */
 export class ProcessManager extends EventEmitter {
-  private current: ManagedProcess | null = null
+  private readonly active = new Set<ManagedProcess>()
 
   spawn(opts: SpawnOptions, handlers: SpawnHandlers = {}): ManagedProcess {
-    // Force PWD to match the chdir'd cwd. Bun-based CLIs (opencode, claude-code)
-    // read `$PWD` rather than the kernel's getcwd() to resolve relative paths and
-    // project root — without this override they operate in the parent CLI process's
-    // dev directory instead of the project folder, producing nothing useful.
-    const env = { ...process.env, PWD: opts.cwd, ...(opts.env ?? {}) }
+    const env = buildSanitizedChildEnv(opts.cwd, process.env, opts.env)
+    const useProcessGroup = process.platform !== 'win32'
+
     const child = spawn(opts.binary, opts.args, {
       cwd: opts.cwd,
       env,
+      detached: useProcessGroup,
       stdio: ['pipe', 'pipe', 'pipe']
     }) as ChildProcessWithoutNullStreams
 
@@ -114,6 +112,15 @@ export class ProcessManager extends EventEmitter {
       cancelling = (async (): Promise<void> => {
         for (const step of ladder) {
           if (child.exitCode !== null || child.signalCode !== null) return
+          // Signal the entire POSIX process group (-pgid) so grandchild shells,
+          // language servers, and MCP processes exit together.
+          if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+            try {
+              process.kill(-child.pid, step.signal)
+            } catch {
+              /* group may already be gone */
+            }
+          }
           try {
             child.kill(step.signal)
           } catch {
@@ -143,22 +150,30 @@ export class ProcessManager extends EventEmitter {
     void exitPromise.then(() => clearTimeout(timer))
 
     const managed: ManagedProcess = { exit: exitPromise, cancel, child }
-    this.current = managed
+    this.active.add(managed)
     void exitPromise.then(() => {
-      if (this.current === managed) this.current = null
+      this.active.delete(managed)
     })
     return managed
   }
 
   /**
-   * Cancel the most recently spawned subprocess, if it's still running.
+   * Cancel every active subprocess managed by this instance.
    */
   async cancelCurrent(): Promise<void> {
-    if (this.current) await this.current.cancel()
+    await this.cancelAll()
+  }
+
+  async cancelAll(): Promise<void> {
+    await Promise.all([...this.active].map((m) => m.cancel()))
   }
 
   hasActive(): boolean {
-    return this.current !== null
+    return this.active.size > 0
+  }
+
+  activeCount(): number {
+    return this.active.size
   }
 }
 

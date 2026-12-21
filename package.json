@@ -1,6 +1,6 @@
 {
   "name": "@iserter/cli-agents",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Run AI coding agent CLIs (Claude Code, Codex, Antigravity, OpenCode) headless from Node, with one interface, normalized events and a fake for tests.",
   "type": "module",
   "license": "MIT",
@@ -38,11 +38,15 @@
     "src",
     "!src/**/*.test.ts"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

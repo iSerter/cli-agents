@@ -67,9 +67,12 @@ type AgentEvent = {
 interface ProviderStatus {
     id: ProviderId;
     available: boolean;
-    reason?: 'not-installed' | 'not-authenticated' | 'version-mismatch' | 'ready';
+    reason?: 'not-installed' | 'not-authenticated' | 'api-key-disallowed' | 'version-mismatch' | 'ready';
     version?: string;
     detail?: string;
+    authMethod?: 'subscription' | 'oauth' | 'api-key' | 'none' | 'unknown';
+    subscriptionTier?: string;
+    loginExpiresAt?: string;
     installHint?: string;
     docsUrl?: string;
     installUrl?: string;
@@ -80,6 +83,9 @@ interface McpServerConfig {
     env?: Record<string, string>;
     type?: 'stdio';
 }
+interface McpJsonFile {
+    mcpServers: Record<string, McpServerConfig>;
+}
 
 type CliProviderId = Extract<ProviderId, 'antigravity' | 'claude-code' | 'codex' | 'fake' | 'opencode'>;
 /** Every CLI provider id, in a stable order (detection, doctor, validation). */
@@ -89,12 +95,35 @@ declare const CLI_PROVIDER_IDS: readonly CliProviderId[];
  * flag, or ignores it when the CLI has none.
  */
 type CliEffort = 'low' | 'medium' | 'high';
+/**
+ * Enforced execution permission mode. Defaults to `'read-only'` in v0.3 so
+ * planning and review stages never execute arbitrary shell, file writes, or web
+ * exfiltration tools.
+ */
+type CliExecutionMode = 'read-only' | 'write';
+/**
+ * Canonical model family used for cross-family pairing and review checks.
+ */
+type CliModelFamily = 'anthropic' | 'google' | 'openai' | 'other';
+type CliAuthMethod = 'subscription' | 'oauth' | 'api-key' | 'none' | 'unknown';
 type CliEvent = AgentEvent;
+interface OpenCodeAuthEntry {
+    providerLabel: string;
+    providerPrefix: string;
+    authType: 'subscription' | 'oauth' | 'api-key';
+    status?: string;
+}
 interface DetectionResult {
     installed: boolean;
     version?: string;
     binaryPath?: string;
     authStatus: 'ok' | 'missing' | 'unknown';
+    authMethod?: CliAuthMethod;
+    subscriptionTier?: string;
+    loginExpiresAt?: string;
+    authDetail?: string;
+    accountEmail?: string;
+    openCodeProviders?: OpenCodeAuthEntry[];
     installHint?: string;
     docsUrl?: string;
     installUrl?: string;
@@ -109,6 +138,11 @@ interface CliCapabilities {
     streamJson: boolean;
     /** Honors SIGINT for graceful shutdown. */
     abortSignal: boolean;
+}
+interface StructuredValidationOutcome {
+    ok: boolean;
+    data?: unknown;
+    errors?: string[];
 }
 interface CliRunRequest {
     /** Project folder; subprocess cwd. */
@@ -128,6 +162,11 @@ interface CliRunRequest {
     /** Reasoning effort; see `CliEffort`. */
     effort?: CliEffort;
     /**
+     * Enforced execution mode. Defaults to `'read-only'` in v0.3.
+     * Only `'write'` permits repository mutations or shell execution.
+     */
+    mode?: CliExecutionMode;
+    /**
      * Maximum wall-clock duration in ms before we forcibly terminate. Default
      * 10 minutes. Always wins against the model's own timeouts.
      */
@@ -136,13 +175,29 @@ interface CliRunRequest {
     outputMode?: 'stream-json' | 'json';
     /** JSON Schema object for structured output. */
     jsonSchema?: Record<string, any>;
+    /**
+     * Caller-supplied structured validator (e.g. Zod `safeParse` wrapper).
+     * When provided alongside or instead of `jsonSchema`, output is validated
+     * and repaired once on failure.
+     */
+    validateOutput?: (candidate: unknown) => StructuredValidationOutcome;
+    /**
+     * Whether to execute 1 automatic repair turn when `structuredOutput` fails
+     * JSON parsing or schema validation. Defaults to `true`.
+     */
+    repairStructuredOutput?: boolean;
+    /**
+     * Persist session state even on providers that default to `--ephemeral`
+     * (e.g. Codex when a follow-up `resumeSessionId` turn is planned).
+     */
+    persistSession?: boolean;
     /** Restrict CLI to specific tools (e.g. Read, Grep, Glob). */
     allowedTools?: string[];
-    /** Bypass tool permission checks. Default false (restricted/safe). */
+    /** Bypass tool permission checks in `'write'` mode. Default false. */
     dangerousSkipPermissions?: boolean;
     /**
-     * Continue an earlier session (Claude Code `--resume`), so a follow-up turn
-     * keeps everything the agent already read instead of starting over.
+     * Continue an earlier session (`claude --resume`, `agy --resume`,
+     * `codex exec resume`, `opencode run --session`).
      */
     resumeSessionId?: string;
 }
@@ -152,6 +207,11 @@ interface CliRunResult {
     tokensIn?: number;
     tokensOut?: number;
     costUsd?: number;
+    /**
+     * Uniform final assistant text across all providers in both `stream-json`
+     * and `json` modes.
+     */
+    text?: string;
     structuredOutput?: any;
     rawOutput?: string;
     /** Provider-reported usage label (e.g. "claude-pro: $0.12 of $100"). */
@@ -166,6 +226,14 @@ interface CliRunResult {
     sessionId?: string;
     /** True when the run was stopped by `timeoutMs`. */
     timedOut?: boolean;
+    /** Actual model ID reported by the CLI stream/result when emitted. */
+    reportedModel?: string;
+    /** Requested model ID from `CliRunRequest.model`. */
+    configuredModel?: string;
+    /** Whether the resolved model came from CLI telemetry or caller config. */
+    modelSource?: 'reported' | 'configured';
+    /** Resolved model family (`anthropic`, `google`, `openai`, `other`). */
+    family?: CliModelFamily;
 }
 interface CliRunError {
     code: AgentErrorCode;
@@ -173,12 +241,19 @@ interface CliRunError {
     /** Upstream API status, when the provider reports one (429 for a usage limit). */
     status?: number;
 }
+interface ManagedCliRun {
+    runId: string;
+    pid?: number;
+    result: Promise<CliRunResult>;
+    cancel(): Promise<void>;
+}
 interface CliAgentProvider {
     readonly id: CliProviderId;
     readonly capabilities: CliCapabilities;
     readonly minimumVersion: string;
     detect(): Promise<DetectionResult>;
     run(opts: CliRunRequest): Promise<CliRunResult>;
+    startRun?(opts: CliRunRequest): ManagedCliRun;
     cancel(): Promise<void>;
 }
 
@@ -198,6 +273,178 @@ interface CliAgentProvider {
  */
 declare function extractJsonCandidate(text: string): unknown;
 
+/**
+ * Strict environment variable allowlist for spawned vendor CLIs (L2).
+ *
+ * Prevents two critical leaks:
+ * 1. Ambient `*_API_KEY` shell variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+ *    `GEMINI_API_KEY`, `GOOGLE_API_KEY`, etc.) silently switching a CLI from
+ *    subscription OAuth usage to pay-per-token API billing.
+ * 2. Parent `CLAUDECODE` / `CLAUDE_CODE_*` session variables (sockets, entrypoints)
+ *    breaking or coupling nested headless Claude Code invocations.
+ */
+declare function isAllowedEnvKey(key: string, isVitest?: boolean): boolean;
+/**
+ * Constructs a sanitized environment dictionary for a CLI child process.
+ * Explicit `overrides` supplied by a provider adapter (e.g. per-run isolated
+ * `XDG_CONFIG_HOME`) are applied after filtering and still checked against
+ * forbidden API-key patterns.
+ */
+declare function buildSanitizedChildEnv(cwd: string, baseEnv?: NodeJS.ProcessEnv, overrides?: Record<string, string>): Record<string, string>;
+
+interface ResolvedModelInfo {
+    reportedModel?: string;
+    configuredModel?: string;
+    modelSource?: 'reported' | 'configured';
+    family?: CliModelFamily;
+}
+/**
+ * Infers the underlying model family from a model identifier (including
+ * prefixed strings like `opencode-go/gpt-6-luna` or `anthropic/claude-opus`)
+ * with provider fallback when the model name is omitted.
+ */
+declare function inferModelFamily(model: string | undefined, provider?: CliProviderId): CliModelFamily;
+declare function resolveModelMetadata(provider: CliProviderId, configuredModel?: string, reportedModel?: string): ResolvedModelInfo;
+
+/**
+ * Lightweight, zero-dependency recursive JSON Schema validator covering the
+ * draft-07 / 2020-12 subset used across CLI structured outputs (`type`,
+ * `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`,
+ * `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `anyOf`, `oneOf`).
+ */
+declare function validateAgainstJsonSchema(value: unknown, schema: Record<string, any>, path?: string): StructuredValidationOutcome;
+/**
+ * Extracts and validates `structuredOutput` from a single provider run result.
+ */
+declare function evaluateStructuredResult(result: CliRunResult, req: Pick<CliRunRequest, 'jsonSchema' | 'validateOutput'>): StructuredValidationOutcome;
+declare function buildSchemaRepairPrompt(originalResult: CliRunResult, errors: string[], jsonSchema?: Record<string, any>): string;
+/**
+ * Wraps a provider's single-attempt execution with L5 schema validation and
+ * up to 1 automatic repair retry when `jsonSchema` or `validateOutput` is set.
+ */
+declare function runWithSchemaValidationAndRepair(executeOnce: (req: CliRunRequest) => Promise<CliRunResult>, req: CliRunRequest, supportsSessionResume?: boolean): Promise<CliRunResult>;
+
+declare class CliAgentRegistry {
+    private readonly providers;
+    private readonly detectionCache;
+    private readonly TTL_MS;
+    constructor(providers?: Partial<Record<CliProviderId, CliAgentProvider>>);
+    get(id: CliProviderId): CliAgentProvider;
+    list(): CliAgentProvider[];
+    detect(id: CliProviderId, opts?: {
+        force?: boolean;
+    }): Promise<DetectionResult>;
+    detectAll(opts?: {
+        force?: boolean;
+    }): Promise<Record<CliProviderId, DetectionResult>>;
+    /**
+     * Convert detection results to the `ProviderStatus` shape used elsewhere
+     * by callers (a settings screen, `smartflows doctor`).
+     */
+    getProviderStatuses(opts?: {
+        force?: boolean;
+        requireSubscriptionAuth?: boolean;
+    }): Promise<ProviderStatus[]>;
+    invalidateCache(id?: CliProviderId): void;
+    /**
+     * Cancel any active subprocess across every provider — call on shutdown.
+     */
+    cancelAll(): Promise<void>;
+}
+
+interface LockOwnerRecord {
+    pid: number;
+    processStartTime: string;
+    runId: string;
+    provider: CliProviderId;
+    acquiredAt: string;
+}
+interface CooldownRecord {
+    provider: CliProviderId;
+    untilMs: number;
+    reason: string;
+    recordedAt: string;
+}
+type ProviderConcurrencyLimits = Partial<Record<CliProviderId, number>>;
+declare const DEFAULT_PROVIDER_CONCURRENCY: Record<CliProviderId, number>;
+/**
+ * Queries the OS start timestamp for `pid` (e.g. `Mon Dec 21 09:00:00 2026` on
+ * macOS/Linux) so lock recovery detects PID reuse after a crash or reboot.
+ * Returns `null` if the process does not exist.
+ */
+declare function getProcessStartTime(pid: number): string | null;
+/**
+ * Verifies whether `{ pid, processStartTime }` is still the exact live OS process.
+ */
+declare function isProcessOwnerAlive(pid: number, expectedStartTime?: string): boolean;
+interface ProviderLockManagerOptions {
+    /** Directory holding cross-process lockfiles. Defaults to `~/.smartflows/locks`. */
+    lockDir?: string;
+    /** Per-provider concurrency limits. */
+    concurrency?: ProviderConcurrencyLimits;
+    /** Polling interval while waiting for a busy slot (ms). Default 150ms. */
+    pollIntervalMs?: number;
+    /** Default cooldown duration on `quota-exceeded` (ms). Default 60_000ms. */
+    quotaCooldownMs?: number;
+}
+interface AcquiredProviderLease {
+    provider: CliProviderId;
+    slot: number;
+    lockPath: string;
+    runId: string;
+    release(): void;
+}
+/**
+ * Cross-process provider concurrency & `$CODEX_HOME` lockfile manager (L8).
+ *
+ * Uses numbered atomic lockfiles `<lockDir>/<provider>.slot-<N>.lock` (`0700` dir,
+ * `wx` exclusive file creation) so concurrent `smartflows` CLI, `SKILL.md`, and
+ * `smartflows serve` processes never exceed provider limits or corrupt
+ * `$CODEX_HOME/auth.json`.
+ */
+declare class ProviderLockManager {
+    readonly lockDir: string;
+    private readonly limits;
+    private readonly pollIntervalMs;
+    private readonly quotaCooldownMs;
+    constructor(opts?: ProviderLockManagerOptions);
+    private ensureDir;
+    getLimit(provider: CliProviderId): number;
+    private slotPath;
+    private cooldownPath;
+    getCooldownRemainingMs(provider: CliProviderId): number;
+    recordQuotaCooldown(provider: CliProviderId, reason: string, durationMs?: number): void;
+    clearQuotaCooldown(provider: CliProviderId): void;
+    /**
+     * Reaps any stale slot lockfiles owned by dead or recycled PIDs.
+     */
+    reapStaleLocks(provider?: CliProviderId): number;
+    private tryReapLockFile;
+    tryAcquire(provider: CliProviderId, runId?: string): AcquiredProviderLease | null;
+    acquire(provider: CliProviderId, opts?: {
+        signal?: AbortSignal;
+        runId?: string;
+        waitForCooldown?: boolean;
+    }): Promise<AcquiredProviderLease>;
+}
+interface RunQueueOptions extends ProviderLockManagerOptions {
+    registry: CliAgentRegistry;
+}
+/**
+ * Coordinates CLI executions across per-provider concurrency lockfiles and
+ * records `quota-exceeded` backoff windows automatically.
+ */
+declare class RunQueue {
+    readonly locks: ProviderLockManager;
+    private readonly registry;
+    constructor(opts: RunQueueOptions);
+    enqueue(providerId: CliProviderId, req: CliRunRequest, opts?: {
+        runId?: string;
+        honorCooldown?: boolean;
+    }): Promise<CliRunResult>;
+}
+
+declare function stripTerminalNoise(raw: string): string;
 /**
  * Locate an executable on PATH using the system `which`/`where` commands.
  * Returns an absolute path or null. We never guess paths — if the binary
@@ -223,13 +470,44 @@ interface VersionProbeResult {
 }
 /**
  * Spawn `<binary> <args>` and capture stdout/stderr to detect the version.
- * Resilient — many CLIs print to stderr, some take time to boot.
  */
 declare function probeVersion(opts: VersionProbeOptions): Promise<VersionProbeResult>;
+type AuthProbeFields = Pick<DetectionResult, 'authStatus' | 'authMethod' | 'subscriptionTier' | 'loginExpiresAt' | 'authDetail' | 'accountEmail' | 'openCodeProviders'>;
+/**
+ * Zero-token Claude Code subscription auth check (`claude auth status --json`).
+ */
+declare function parseClaudeAuthOutput(raw: string): AuthProbeFields;
+declare function probeClaudeAuth(binary: string): Promise<AuthProbeFields>;
+/**
+ * Zero-token Antigravity CLI subscription auth check (`agy login --status`).
+ */
+declare function parseAntigravityAuthOutput(raw: string, exitCode: number | null): AuthProbeFields;
+declare function probeAntigravityAuth(binary: string): Promise<AuthProbeFields>;
+declare function probeAntigravityUsage(binary: string): Promise<Record<string, unknown> | string | null>;
+/**
+ * Zero-token Codex CLI subscription auth check (`codex login status`).
+ */
+declare function parseCodexAuthOutput(raw: string): AuthProbeFields;
+declare function probeCodexAuth(binary: string): Promise<AuthProbeFields>;
+/**
+ * Parses `opencode auth list` rows.
+ * Note: OpenCode Go (`opencode-go/*`) is OpenCode's flat-rate subscription plan,
+ * even though `opencode auth list` prints `"API key"` in its credential column.
+ */
+declare function parseOpenCodeAuthOutput(raw: string): AuthProbeFields;
+declare function probeOpenCodeAuth(binary: string): Promise<AuthProbeFields>;
+/**
+ * Verifies that a configured OpenCode `<provider>/<model>` string resolves to a
+ * subscription/OAuth integration (such as `opencode-go/*`, `github-copilot/*`, or
+ * OAuth-backed `openai/*`) rather than a pay-per-token stored API key.
+ */
+declare function verifyOpenCodeModelSubscription(detection: DetectionResult, modelId: string | undefined): {
+    allowed: boolean;
+    reason: string;
+};
 /**
  * Compare two semver-like strings. Treats missing components as 0. Returns
- * -1 if a < b, 0 if equal, 1 if a > b. Prerelease tags are stripped — for
- * our use case "older than min" is sufficient resolution.
+ * -1 if a < b, 0 if equal, 1 if a > b. Prerelease tags are stripped.
  */
 declare function compareSemver(a: string, b: string): number;
 declare function isVersionAtLeast(actual: string | undefined, minimum: string): boolean;
@@ -279,49 +557,68 @@ interface SpawnHandlers {
     onSpawnError?: (err: Error) => void;
 }
 /**
- * Manages one long-running CLI subprocess: line-buffered stream parsing,
- * abort signal propagation, and a graceful termination ladder so cancel
- * never leaves a zombie behind.
- *
- * Caller is responsible for translating stream chunks → AgentEvents.
+ * Manages concurrent CLI subprocesses: sanitized environment allowlist (L2),
+ * POSIX process-group isolation + `-pgid` termination ladder (L6), line-buffered
+ * stream parsing, and independent per-run cancellation handles.
  */
 declare class ProcessManager extends EventEmitter {
-    private current;
+    private readonly active;
     spawn(opts: SpawnOptions, handlers?: SpawnHandlers): ManagedProcess;
     /**
-     * Cancel the most recently spawned subprocess, if it's still running.
+     * Cancel every active subprocess managed by this instance.
      */
     cancelCurrent(): Promise<void>;
+    cancelAll(): Promise<void>;
     hasActive(): boolean;
+    activeCount(): number;
 }
 
+declare function buildAntigravityArgs(req: CliRunRequest, promptFile: string): string[];
 declare class AntigravityProvider implements CliAgentProvider {
     readonly id: "antigravity";
     readonly capabilities: CliCapabilities;
     readonly minimumVersion = "1.0.0";
     private readonly procs;
     detect(): Promise<DetectionResult>;
+    startRun(req: CliRunRequest): ManagedCliRun;
     run(req: CliRunRequest): Promise<CliRunResult>;
+    private executeOnce;
     cancel(): Promise<void>;
 }
 
+declare function prepareClaudeJsonSchema(rawSchema: Record<string, any>): Record<string, any>;
+declare function buildClaudeArgs(req: CliRunRequest, opts?: {
+    permissionModeOverride?: string;
+}): string[];
 declare class ClaudeCodeProvider implements CliAgentProvider {
     readonly id: "claude-code";
     readonly capabilities: CliCapabilities;
     readonly minimumVersion = "1.0.0";
     private readonly procs;
     detect(): Promise<DetectionResult>;
+    startRun(req: CliRunRequest): ManagedCliRun;
     run(req: CliRunRequest): Promise<CliRunResult>;
+    private executeOnce;
     cancel(): Promise<void>;
 }
+interface ClaudeJsonOutput {
+    structuredOutput?: any;
+    rawResultText?: string;
+    costUsd?: number;
+    tokensIn?: number;
+    tokensOut?: number;
+    error?: CliRunError;
+    sessionId?: string;
+    reportedModel?: string;
+}
+declare function classifyClaudeResultError(json: Record<string, any>): CliRunError;
+declare function parseClaudeJsonOutput(rawStdout: string): ClaudeJsonOutput;
 
-/**
- * `--output-schema` goes through OpenAI structured outputs, which rejects an
- * object schema that leaves `additionalProperties` open. Close every object
- * that does not say otherwise.
- */
 declare function prepareCodexJsonSchema(schema: unknown): unknown;
-/** Maps a `CliRunRequest` onto `codex exec` arguments. The prompt goes on stdin (`-`). */
+/**
+ * Maps a `CliRunRequest` onto `codex exec` arguments.
+ * Defaults to `mode: 'read-only'` (`--sandbox read-only --ephemeral`) in v0.3.
+ */
 declare function buildCodexArgs(req: CliRunRequest, files: {
     schemaFile?: string;
     lastMessageFile: string;
@@ -332,31 +629,33 @@ declare class CodexProvider implements CliAgentProvider {
     readonly minimumVersion = "0.40.0";
     private readonly procs;
     detect(): Promise<DetectionResult>;
+    startRun(req: CliRunRequest): ManagedCliRun;
     run(req: CliRunRequest): Promise<CliRunResult>;
+    private executeOnce;
     cancel(): Promise<void>;
 }
 
-/**
- * One scripted answer. `match` picks the step by the request's model, so one
- * fake can stand in for several entries of a fallback chain; a step without
- * `match` answers whatever call reaches it.
- */
+interface FakeToolCall {
+    id?: string;
+    tool: string;
+    input: unknown;
+}
 interface FakeStep {
-    /**
-     * Which calls the step answers: a model, and/or text the rendered prompt
-     * must contain (several calls to one model in one stage, e.g. one per
-     * item, each get their own step whatever order they run in).
-     */
     match?: {
         model?: string;
         promptIncludes?: string;
     };
     /** Output the "agent" returns (an object for JSON mode, or a string). */
     output?: unknown;
+    /** Optional explicit text override (defaults to string output or stringified JSON). */
+    text?: string;
+    /** Optional simulated reported model ID (to test L7 family verification). */
+    reportedModel?: string;
+    /** Optional simulated tool-call events (to test blindness read audits). */
+    toolCalls?: FakeToolCall[];
     /**
      * Files the "agent" writes into the request's cwd before answering, as
-     * `relative path → content`. The fake provider is agentic stages' test
-     * double; absolute paths and `..` are rejected so tests stay in the sandbox.
+     * `relative path → content`. Blocked when `req.mode` is `'read-only'`.
      */
     writeFiles?: Record<string, string>;
     /** A provider failure instead of an answer. */
@@ -369,22 +668,20 @@ interface FakeStep {
     repeat?: boolean;
     /** Reported duration; defaults to 1 ms. */
     durationMs?: number;
+    /** Real async delay before resolving (useful for concurrency/lock tests). */
+    delayMs?: number;
 }
 interface FakeScript {
     steps: FakeStep[];
 }
 interface FakeCall {
+    cwd: string;
     model?: string;
     effort?: string;
+    mode: CliExecutionMode;
     prompt: string;
     resumeSessionId?: string;
 }
-/**
- * A provider that never spawns anything: it replays scripted steps, either
- * inline or from a fixture JSON file (`{ "steps": [...] }`). Each call takes
- * the first unused step whose `match` fits the request. A call with nothing
- * left to replay fails like a crashed CLI.
- */
 declare class FakeProvider implements CliAgentProvider {
     readonly id: CliProviderId;
     readonly capabilities: CliCapabilities;
@@ -394,45 +691,36 @@ declare class FakeProvider implements CliAgentProvider {
     private readonly used;
     constructor(script?: FakeScript | FakeStep[] | string);
     detect(): Promise<DetectionResult>;
+    startRun(req: CliRunRequest): ManagedCliRun;
     run(req: CliRunRequest): Promise<CliRunResult>;
+    private executeOnce;
     cancel(): Promise<void>;
 }
 
+/**
+ * Builds an isolated OpenCode V2 configuration object written to
+ * `<perRunTmp>/xdg-config/opencode/opencode.json` (`XDG_CONFIG_HOME`).
+ *
+ * Verified against OpenCode v2.5.1 (`opencode debug agents --standalone` and
+ * `opencode debug paths`):
+ * - `XDG_CONFIG_HOME` overrides `~/.config/opencode` while preserving
+ *   credentials stored in `XDG_DATA_HOME` (`~/.local/share/opencode`).
+ * - Replaces `.env: ask` with `deny` so headless runs never hang waiting for a prompt.
+ * - In `read-only` mode, denies `edit`, `write`, `patch`, `shell`, `bash`,
+ *   `webfetch`, `websearch`, `browser`, `question`, and disables external MCP servers.
+ */
+declare function buildOpenCodeIsolatedConfig(mode: CliExecutionMode): Record<string, unknown>;
+declare function buildOpenCodeArgs(req: CliRunRequest): string[];
 declare class OpenCodeProvider implements CliAgentProvider {
     readonly id: "opencode";
     readonly capabilities: CliCapabilities;
     readonly minimumVersion = "0.1.0";
     private readonly procs;
     detect(): Promise<DetectionResult>;
+    startRun(req: CliRunRequest): ManagedCliRun;
     run(req: CliRunRequest): Promise<CliRunResult>;
+    private executeOnce;
     cancel(): Promise<void>;
-}
-
-declare class CliAgentRegistry {
-    private readonly providers;
-    private readonly detectionCache;
-    private readonly TTL_MS;
-    constructor(providers?: Partial<Record<CliProviderId, CliAgentProvider>>);
-    get(id: CliProviderId): CliAgentProvider;
-    list(): CliAgentProvider[];
-    detect(id: CliProviderId, opts?: {
-        force?: boolean;
-    }): Promise<DetectionResult>;
-    detectAll(opts?: {
-        force?: boolean;
-    }): Promise<Record<CliProviderId, DetectionResult>>;
-    /**
-     * Convert detection results to the `ProviderStatus` shape used elsewhere
-     * by callers (a settings screen, a default-provider picker).
-     */
-    getProviderStatuses(opts?: {
-        force?: boolean;
-    }): Promise<ProviderStatus[]>;
-    invalidateCache(id?: CliProviderId): void;
-    /**
-     * Cancel any active subprocess across every provider — call on shutdown.
-     */
-    cancelAll(): Promise<void>;
 }
 
 interface ParseOutcome$1 {
@@ -444,77 +732,39 @@ interface ParseOutcome$1 {
 }
 interface AntigravityParseContext {
     toolNames: Map<string, string>;
+    conversationId?: string;
+    reportedModel?: string;
+    finalText?: string;
+    deltaTexts: string[];
+    error?: CliRunError;
 }
 declare function createAntigravityParseContext(): AntigravityParseContext;
-/**
- * Parse an NDJSON line emitted by Antigravity CLI (`agy -p ... --output-format stream-json`).
- *
- * Antigravity CLI emits structured event envelopes such as:
- * - `{"event":"init", ...}`
- * - `{"event":"step_update", "step_update": {"step_type":"tool"|"agent_response"|"thinking"|"user_input", "state":"ACTIVE"|"DONE", ...}}`
- * - `{"event":"result", "result": {"status":"SUCCESS"|"ERROR", "response":"...", "usage":{...}}}`
- */
+declare function classifyAntigravityError(message: string): CliRunError;
 declare function parseAntigravityStreamJsonLine(line: string, ctx?: AntigravityParseContext): ParseOutcome$1;
 
-/**
- * Claude Code's `--output-format stream-json --verbose` emits one JSON object
- * per line. The real schema wraps model turns in Anthropic message envelopes:
- *
- *   {"type":"system","subtype":"init",...}
- *   {"type":"assistant","message":{"role":"assistant","content":[
- *      {"type":"text","text":"..."},{"type":"tool_use","id":"toolu_…","name":"Bash","input":{…}}]}}
- *   {"type":"user","message":{"role":"user","content":[
- *      {"type":"tool_result","tool_use_id":"toolu_…","content":"…","is_error":true}]}}
- *   {"type":"rate_limit_event",...}
- *   {"type":"result","subtype":"success","result":"<final answer>","total_cost_usd":…,"usage":{…}}
- *
- * Only the `result` line carries the finished answer — the `assistant` lines
- * are intermediate turns and the `user` lines are tool-result echoes. Both are
- * useful to *show* in the activity feed but must never be concatenated into a
- * stage artifact, which is why the final message is tagged `final: true`.
- *
- * Reference: https://docs.claude.com/en/docs/claude-code (stream-json
- * output format section).
- */
 interface ParseOutcome {
     events: CliEvent[];
     /** True when the line wasn't valid JSON at all. Caller may fall back to raw text mode. */
     unparseable?: boolean;
     /**
      * True when the line *was* valid JSON but carried a `type` we don't model.
-     * Distinct from `unparseable`: schema drift is safe to ignore, whereas
-     * non-JSON means the CLI isn't speaking stream-json and raw text is all we get.
      */
     unknownType?: boolean;
 }
-/**
- * Per-run state. Tool results arrive in a later line than the tool call, and
- * only carry `tool_use_id`, so we remember the id→name mapping to label them.
- * Create one per subprocess run; omit it and tool results are labelled `unknown`.
- */
 interface StreamParseContext {
     toolNames: Map<string, string>;
+    sessionId?: string;
+    reportedModel?: string;
+    finalText?: string;
+    assistantChunks: string[];
+    error?: CliRunError;
 }
+declare function createStreamParseContext(): StreamParseContext;
+declare function classifyClaudeStreamError(subtype: unknown, message: string, apiStatus?: number): AgentErrorCode;
 declare function parseClaudeStreamJsonLine(line: string, ctx?: StreamParseContext): ParseOutcome;
 
-/**
- * OpenCode emits a mix of structured JSON events (`{"event":"...", ...}`)
- * and plain text. We try JSON first; if that fails the line falls through
- * to text. The structured events we know about: `assistant`, `tool_call`,
- * `tool_result`, `error`, `usage`. Anything else becomes a plain assistant
- * message.
- */
+declare function classifyOpenCodeError(message: string): CliRunError;
 declare function parseOpenCodeLine(line: string): CliEvent[];
-/**
- * State gathered from `opencode run --format json` while it runs. The CLI
- * prints one JSON object per line (JSONL):
- *
- *   {"type":"step_start",…,"part":{"type":"step-start"}}
- *   {"type":"text",…,"part":{"type":"text","text":"…"}}
- *   {"type":"tool_use",…,"part":{"id":"…","tool":"read","state":{…}}}
- *   {"type":"step_finish",…,"part":{"type":"step-finish","reason":"stop","tokens":{…},"cost":…}}
- *   {"type":"error",…,"error":{…}}
- */
 interface OpenCodeJsonContext {
     /** Assistant text chunks, in order; join to recover the answer. */
     texts: string[];
@@ -522,30 +772,15 @@ interface OpenCodeJsonContext {
     tokensOut: number;
     costUsd: number;
     sessionId?: string;
+    reportedModel?: string;
     error?: CliRunError;
 }
 declare function createOpenCodeJsonContext(): OpenCodeJsonContext;
-declare function classifyOpenCodeError(message: string): CliRunError;
-/**
- * Parses one `opencode run --format json` NDJSON line, accumulating answer
- * text, usage, session id and errors in `ctx`. Lines that are not opencode
- * JSON events fall back to {@link parseOpenCodeLine}; non-JSON lines surface
- * as plain assistant text so nothing is silently dropped.
- */
 declare function parseOpenCodeJsonLine(line: string, ctx: OpenCodeJsonContext): CliEvent[];
 
-/**
- * State gathered from `codex exec --json` while it runs. The CLI prints one
- * JSON object per line:
- *
- *   {"type":"thread.started","thread_id":"…"}
- *   {"type":"turn.started"}
- *   {"type":"item.completed","item":{"type":"agent_message","text":"…"}}
- *   {"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}
- *   {"type":"error","message":"…"} / {"type":"turn.failed","error":{"message":"…"}}
- */
 interface CodexParseContext {
     threadId?: string;
+    reportedModel?: string;
     lastMessage?: string;
     tokensIn: number;
     tokensOut: number;
@@ -559,5 +794,5 @@ interface CodexLineResult {
 }
 declare function parseCodexLine(line: string, ctx: CodexParseContext): CodexLineResult;
 
-export { AntigravityProvider, CLI_PROVIDER_IDS, ClaudeCodeProvider, CliAgentRegistry, CodexProvider, DEFAULT_TERMINATION_LADDER, FakeProvider, OpenCodeProvider, ProcessManager, buildCodexArgs, classifyCodexError, classifyOpenCodeError, compareSemver, createAntigravityParseContext, createCodexParseContext, createOpenCodeJsonContext, extractJsonCandidate, isVersionAtLeast, parseAntigravityStreamJsonLine, parseClaudeStreamJsonLine, parseCodexLine, parseOpenCodeJsonLine, parseOpenCodeLine, prepareCodexJsonSchema, probeVersion, whichBinary };
-export type { AntigravityParseContext, CliAgentProvider, CliCapabilities, CliEffort, CliEvent, CliProviderId, CliRunError, CliRunRequest, CliRunResult, CodexParseContext, DetectionResult, FakeCall, FakeScript, FakeStep, ManagedProcess, OpenCodeJsonContext, ProcessExit, SpawnOptions, TerminationStep, VersionProbeResult };
+export { AntigravityProvider, CLI_PROVIDER_IDS, ClaudeCodeProvider, CliAgentRegistry, CodexProvider, DEFAULT_PROVIDER_CONCURRENCY, DEFAULT_TERMINATION_LADDER, FakeProvider, OpenCodeProvider, ProcessManager, ProviderLockManager, RunQueue, buildAntigravityArgs, buildClaudeArgs, buildCodexArgs, buildOpenCodeArgs, buildOpenCodeIsolatedConfig, buildSanitizedChildEnv, buildSchemaRepairPrompt, classifyAntigravityError, classifyClaudeResultError, classifyClaudeStreamError, classifyCodexError, classifyOpenCodeError, compareSemver, createAntigravityParseContext, createCodexParseContext, createOpenCodeJsonContext, createStreamParseContext, evaluateStructuredResult, extractJsonCandidate, getProcessStartTime, inferModelFamily, isAllowedEnvKey, isProcessOwnerAlive, isVersionAtLeast, parseAntigravityAuthOutput, parseAntigravityStreamJsonLine, parseClaudeAuthOutput, parseClaudeJsonOutput, parseClaudeStreamJsonLine, parseCodexAuthOutput, parseCodexLine, parseOpenCodeAuthOutput, parseOpenCodeJsonLine, parseOpenCodeLine, prepareClaudeJsonSchema, prepareCodexJsonSchema, probeAntigravityAuth, probeAntigravityUsage, probeClaudeAuth, probeCodexAuth, probeOpenCodeAuth, probeVersion, resolveModelMetadata, runWithSchemaValidationAndRepair, stripTerminalNoise, validateAgainstJsonSchema, verifyOpenCodeModelSubscription, whichBinary };
+export type { AcquiredProviderLease, AgentErrorCode, AgentEvent, AntigravityParseContext, AuthProbeFields, CliAgentProvider, CliAuthMethod, CliCapabilities, CliEffort, CliEvent, CliExecutionMode, CliModelFamily, CliProviderId, CliRunError, CliRunRequest, CliRunResult, CodexParseContext, CooldownRecord, DetectionResult, FakeCall, FakeScript, FakeStep, FakeToolCall, LockOwnerRecord, ManagedCliRun, ManagedProcess, McpJsonFile, McpServerConfig, OpenCodeAuthEntry, OpenCodeJsonContext, ProcessExit, ProviderConcurrencyLimits, ProviderId, ProviderLockManagerOptions, ProviderStatus, ResolvedModelInfo, RunQueueOptions, SpawnOptions, StreamParseContext, StructuredValidationOutcome, TerminationStep, VersionProbeResult };

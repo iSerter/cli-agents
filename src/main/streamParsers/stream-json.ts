@@ -1,51 +1,29 @@
-import type { CliEvent } from '../../common/types'
+import type { AgentErrorCode } from '../../common/external-types'
+import type { CliEvent, CliRunError } from '../../common/types'
 
-/**
- * Claude Code's `--output-format stream-json --verbose` emits one JSON object
- * per line. The real schema wraps model turns in Anthropic message envelopes:
- *
- *   {"type":"system","subtype":"init",...}
- *   {"type":"assistant","message":{"role":"assistant","content":[
- *      {"type":"text","text":"..."},{"type":"tool_use","id":"toolu_…","name":"Bash","input":{…}}]}}
- *   {"type":"user","message":{"role":"user","content":[
- *      {"type":"tool_result","tool_use_id":"toolu_…","content":"…","is_error":true}]}}
- *   {"type":"rate_limit_event",...}
- *   {"type":"result","subtype":"success","result":"<final answer>","total_cost_usd":…,"usage":{…}}
- *
- * Only the `result` line carries the finished answer — the `assistant` lines
- * are intermediate turns and the `user` lines are tool-result echoes. Both are
- * useful to *show* in the activity feed but must never be concatenated into a
- * stage artifact, which is why the final message is tagged `final: true`.
- *
- * Reference: https://docs.claude.com/en/docs/claude-code (stream-json
- * output format section).
- */
 export interface ParseOutcome {
   events: CliEvent[]
   /** True when the line wasn't valid JSON at all. Caller may fall back to raw text mode. */
   unparseable?: boolean
   /**
    * True when the line *was* valid JSON but carried a `type` we don't model.
-   * Distinct from `unparseable`: schema drift is safe to ignore, whereas
-   * non-JSON means the CLI isn't speaking stream-json and raw text is all we get.
    */
   unknownType?: boolean
 }
 
-/**
- * Per-run state. Tool results arrive in a later line than the tool call, and
- * only carry `tool_use_id`, so we remember the id→name mapping to label them.
- * Create one per subprocess run; omit it and tool results are labelled `unknown`.
- */
 export interface StreamParseContext {
   toolNames: Map<string, string>
+  sessionId?: string
+  reportedModel?: string
+  finalText?: string
+  assistantChunks: string[]
+  error?: CliRunError
 }
 
 export function createStreamParseContext(): StreamParseContext {
-  return { toolNames: new Map() }
+  return { toolNames: new Map(), assistantChunks: [] }
 }
 
-/** Event line types that are informational only and carry nothing we surface. */
 const IGNORED_TYPES = new Set([
   'rate_limit_event',
   'stream_event',
@@ -53,6 +31,22 @@ const IGNORED_TYPES = new Set([
   'control_response',
   'summary'
 ])
+
+const QUOTA_TEXT = /session limit|usage limit|weekly limit|rate limit|quota|too many requests/i
+const AUTH_TEXT = /not logged in|please run `?(?:claude )?login|authentication failed|unauthorized|invalid oauth|401/i
+
+export function classifyClaudeStreamError(
+  subtype: unknown,
+  message: string,
+  apiStatus?: number
+): AgentErrorCode {
+  const s = typeof subtype === 'string' ? subtype : ''
+  if (s.includes('max_turns') || s.includes('max_tokens')) return 'context-overflow'
+  if (apiStatus === 429 || QUOTA_TEXT.test(message)) return 'quota-exceeded'
+  if (s.includes('rate')) return 'rate-limited'
+  if (apiStatus === 401 || AUTH_TEXT.test(message)) return 'provider-not-authenticated'
+  return 'unknown'
+}
 
 export function parseClaudeStreamJsonLine(
   line: string,
@@ -70,12 +64,22 @@ export function parseClaudeStreamJsonLine(
   const evt = payload as Record<string, unknown>
   const type = typeof evt.type === 'string' ? evt.type : ''
 
+  if (ctx) {
+    if (typeof evt.session_id === 'string' && evt.session_id) {
+      ctx.sessionId = evt.session_id
+    }
+    if (typeof evt.model === 'string' && evt.model) {
+      ctx.reportedModel = evt.model
+    }
+  }
+
   if (IGNORED_TYPES.has(type)) return { events: [] }
 
   switch (type) {
     case 'system': {
-      // Initial handshake / session metadata. Ignore unless it carries an error.
       if (typeof evt.error === 'string') {
+        const err: CliRunError = { code: 'subprocess-crashed', message: String(evt.error) }
+        if (ctx) ctx.error = err
         return {
           events: [
             {
@@ -91,18 +95,31 @@ export function parseClaudeStreamJsonLine(
     }
     case 'assistant':
     case 'message': {
+      if (
+        ctx &&
+        evt.message &&
+        typeof evt.message === 'object' &&
+        typeof (evt.message as Record<string, unknown>).model === 'string'
+      ) {
+        ctx.reportedModel = (evt.message as Record<string, unknown>).model as string
+      }
       const envelope = evt.message ?? evt.content ?? evt.text
       const blocks = contentBlocks(envelope)
-      if (blocks) return { events: assistantBlockEvents(blocks, ctx) }
-      // Legacy/flat shape: the whole envelope is the text.
+      if (blocks) {
+        const evs = assistantBlockEvents(blocks, ctx)
+        for (const e of evs) {
+          if (e.kind === 'message' && e.role === 'assistant') ctx?.assistantChunks.push(e.text)
+        }
+        return { events: evs }
+      }
       const text = extractText(envelope)
       if (!text) return { events: [] }
+      ctx?.assistantChunks.push(text)
       return {
         events: [{ kind: 'message', role: 'assistant', text, markdown: true }]
       }
     }
     case 'user': {
-      // Tool-result echoes fed back to the model. Never assistant output.
       const blocks = contentBlocks(evt.message ?? evt.content)
       if (!blocks) return { events: [] }
       return { events: userBlockEvents(blocks, ctx) }
@@ -131,17 +148,25 @@ export function parseClaudeStreamJsonLine(
     case 'result':
     case 'final': {
       const events: CliEvent[] = []
-      // The finished answer lives in `result` on modern builds; older/other
-      // shapes used `message`/`content`/`text`.
       const text = extractText(evt.result ?? evt.message ?? evt.content ?? evt.text)
+      const isErr = evt.is_error === true || (typeof evt.subtype === 'string' && evt.subtype !== 'success')
+      if (text && !isErr && ctx) {
+        ctx.finalText = text
+      }
       if (text) {
         events.push({ kind: 'message', role: 'assistant', text, markdown: true, final: true })
       }
-      if (evt.is_error === true || (typeof evt.subtype === 'string' && evt.subtype !== 'success')) {
+      if (isErr) {
+        const apiStatus = typeof evt.api_error_status === 'number' ? evt.api_error_status : undefined
+        const msg = text || `Claude Code ended with "${String(evt.subtype ?? 'error')}"`
+        const code = classifyClaudeStreamError(evt.subtype, msg, apiStatus)
+        if (ctx) {
+          ctx.error = { code, message: msg, ...(apiStatus !== undefined ? { status: apiStatus } : {}) }
+        }
         events.push({
           kind: 'error',
-          code: errorCodeForSubtype(evt.subtype),
-          message: text || `Claude Code ended with "${String(evt.subtype ?? 'error')}"`,
+          code,
+          message: msg,
           recoverable: false
         })
       }
@@ -152,9 +177,6 @@ export function parseClaudeStreamJsonLine(
         const tokensOut = numOrUndef(usage?.output_tokens)
         const cacheRead = numOrUndef(usage?.cache_read_input_tokens)
         const cacheCreate = numOrUndef(usage?.cache_creation_input_tokens)
-        // subscriptionUsage is a free-form string. Claude Pro/Max users
-        // pay no per-token cost; surface cache stats and any reported quota
-        // string so the UI can show "subscription quota used" instead of $.
         const subParts: string[] = []
         if (cacheRead) subParts.push(`cache read ${cacheRead} tok`)
         if (cacheCreate) subParts.push(`cache wrote ${cacheCreate} tok`)
@@ -174,18 +196,17 @@ export function parseClaudeStreamJsonLine(
     }
     case 'error': {
       const message = String(evt.message ?? evt.error ?? 'CLI returned an error')
+      const code = classifyClaudeStreamError(undefined, message)
+      if (ctx) ctx.error = { code, message }
       return {
-        events: [{ kind: 'error', code: 'unknown', message, recoverable: false }]
+        events: [{ kind: 'error', code, message, recoverable: false }]
       }
     }
     default:
-      // Valid JSON, unmodelled `type` — schema drift. Ignore it; do NOT let the
-      // caller dump the raw line into the transcript.
       return { events: [], unknownType: true }
   }
 }
 
-/** Content blocks of an assistant turn: text, thinking, and tool calls. */
 function assistantBlockEvents(
   blocks: Record<string, unknown>[],
   ctx?: StreamParseContext
@@ -213,7 +234,6 @@ function assistantBlockEvents(
   return events
 }
 
-/** Content blocks of a `user` turn — in practice, tool results fed back in. */
 function userBlockEvents(
   blocks: Record<string, unknown>[],
   ctx?: StreamParseContext
@@ -233,10 +253,6 @@ function userBlockEvents(
   return events
 }
 
-/**
- * Returns the `content` array of an Anthropic message envelope, or null when
- * the value isn't one (a bare string, or `content` given as a plain string).
- */
 function contentBlocks(value: unknown): Record<string, unknown>[] | null {
   if (!value || typeof value !== 'object') return null
   const obj = value as Record<string, unknown>
@@ -247,13 +263,6 @@ function contentBlocks(value: unknown): Record<string, unknown>[] | null {
       !!item && typeof item === 'object' && typeof (item as Record<string, unknown>).type === 'string'
   )
   return blocks.length > 0 ? blocks : null
-}
-
-function errorCodeForSubtype(subtype: unknown): 'context-overflow' | 'rate-limited' | 'unknown' {
-  const s = typeof subtype === 'string' ? subtype : ''
-  if (s.includes('max_turns') || s.includes('max_tokens')) return 'context-overflow'
-  if (s.includes('rate')) return 'rate-limited'
-  return 'unknown'
 }
 
 function extractText(value: unknown): string | undefined {

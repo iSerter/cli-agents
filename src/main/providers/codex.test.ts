@@ -17,9 +17,13 @@ describe('buildCodexArgs', () => {
     expect(args.at(-1)).toBe('-')
   })
 
-  it('sandboxes by default and bypasses only when asked', () => {
-    expect(buildCodexArgs(base, { lastMessageFile: 'l' })).toContain('workspace-write')
-    const open = buildCodexArgs({ ...base, dangerousSkipPermissions: true }, { lastMessageFile: 'l' })
+  it('defaults to read-only ephemeral sandbox and switches to workspace-write or bypass in write mode', () => {
+    const ro = buildCodexArgs(base, { lastMessageFile: 'l' })
+    expect(ro).toContain('read-only')
+    expect(ro).toContain('--ephemeral')
+    const write = buildCodexArgs({ ...base, mode: 'write' }, { lastMessageFile: 'l' })
+    expect(write).toContain('workspace-write')
+    const open = buildCodexArgs({ ...base, mode: 'write', dangerousSkipPermissions: true }, { lastMessageFile: 'l' })
     expect(open).toContain('--dangerously-bypass-approvals-and-sandbox')
     expect(open).not.toContain('--sandbox')
   })
@@ -72,6 +76,7 @@ describe('parseCodexLine', () => {
 const FAKE_CODEX = `#!/usr/bin/env node
 const argv = process.argv.slice(2)
 if (argv.includes('--version')) { console.log('codex-cli 9.9.9'); process.exit(0) }
+if (argv[0] === 'login') { console.log('Logged in using ChatGPT'); process.exit(0) }
 let stdin = ''
 process.stdin.on('data', (d) => { stdin += d })
 process.stdin.on('end', () => {

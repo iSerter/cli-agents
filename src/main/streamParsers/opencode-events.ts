@@ -6,13 +6,21 @@ function generateId(): string {
   return `opencode-${Date.now()}-${_counter}`
 }
 
-/**
- * OpenCode emits a mix of structured JSON events (`{"event":"...", ...}`)
- * and plain text. We try JSON first; if that fails the line falls through
- * to text. The structured events we know about: `assistant`, `tool_call`,
- * `tool_result`, `error`, `usage`. Anything else becomes a plain assistant
- * message.
- */
+const OPENCODE_QUOTA_TEXT =
+  /session limit|usage limit|weekly limit|rate limit|quota|too many requests|429/i
+const OPENCODE_AUTH_TEXT =
+  /not logged in|not authenticated|unauthorized|401|no credentials|opencode auth login|invalid api key|api key has expired|token has expired|authentication failed/i
+
+export function classifyOpenCodeError(message: string): CliRunError {
+  if (OPENCODE_QUOTA_TEXT.test(message)) {
+    return { code: 'quota-exceeded', message }
+  }
+  if (OPENCODE_AUTH_TEXT.test(message)) {
+    return { code: 'provider-not-authenticated', message }
+  }
+  return { code: 'unknown', message }
+}
+
 export function parseOpenCodeLine(line: string): CliEvent[] {
   const text = line.trim()
   if (!text) return []
@@ -60,15 +68,18 @@ export function parseOpenCodeLine(line: string): CliEvent[] {
               tokensOut: typeof evt.output_tokens === 'number' ? evt.output_tokens : undefined
             }
           ]
-        case 'error':
+        case 'error': {
+          const msg = String(evt.message ?? evt.error ?? 'OpenCode reported an error')
+          const classified = classifyOpenCodeError(msg)
           return [
             {
               kind: 'error',
-              code: 'unknown',
-              message: String(evt.message ?? evt.error ?? 'OpenCode reported an error'),
+              code: classified.code,
+              message: msg,
               recoverable: false
             }
           ]
+        }
       }
     } catch {
       // Fall through to plain text.
@@ -77,16 +88,6 @@ export function parseOpenCodeLine(line: string): CliEvent[] {
   return [{ kind: 'message', role: 'assistant', text, markdown: false }]
 }
 
-/**
- * State gathered from `opencode run --format json` while it runs. The CLI
- * prints one JSON object per line (JSONL):
- *
- *   {"type":"step_start",…,"part":{"type":"step-start"}}
- *   {"type":"text",…,"part":{"type":"text","text":"…"}}
- *   {"type":"tool_use",…,"part":{"id":"…","tool":"read","state":{…}}}
- *   {"type":"step_finish",…,"part":{"type":"step-finish","reason":"stop","tokens":{…},"cost":…}}
- *   {"type":"error",…,"error":{…}}
- */
 export interface OpenCodeJsonContext {
   /** Assistant text chunks, in order; join to recover the answer. */
   texts: string[]
@@ -94,6 +95,7 @@ export interface OpenCodeJsonContext {
   tokensOut: number
   costUsd: number
   sessionId?: string
+  reportedModel?: string
   error?: CliRunError
 }
 
@@ -101,21 +103,8 @@ export function createOpenCodeJsonContext(): OpenCodeJsonContext {
   return { texts: [], tokensIn: 0, tokensOut: 0, costUsd: 0 }
 }
 
-/** Plan limits and 429s: asking again cannot help until the limit resets. */
-const OPENCODE_QUOTA_TEXT = /session limit|usage limit|weekly limit|rate limit|quota|too many requests|429/i
-
-export function classifyOpenCodeError(message: string): CliRunError {
-  return { code: OPENCODE_QUOTA_TEXT.test(message) ? 'quota-exceeded' : 'unknown', message }
-}
-
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 
-/**
- * Parses one `opencode run --format json` NDJSON line, accumulating answer
- * text, usage, session id and errors in `ctx`. Lines that are not opencode
- * JSON events fall back to {@link parseOpenCodeLine}; non-JSON lines surface
- * as plain assistant text so nothing is silently dropped.
- */
 export function parseOpenCodeJsonLine(line: string, ctx: OpenCodeJsonContext): CliEvent[] {
   const text = line.trim()
   if (!text) return []
@@ -130,6 +119,23 @@ export function parseOpenCodeJsonLine(line: string, ctx: OpenCodeJsonContext): C
   }
   if (typeof evt.sessionID === 'string' && !ctx.sessionId) ctx.sessionId = evt.sessionID
   const part = (evt.part ?? {}) as Record<string, unknown>
+
+  const modelId =
+    typeof evt.modelID === 'string'
+      ? evt.modelID
+      : typeof part.modelID === 'string'
+        ? part.modelID
+        : undefined
+  const providerId =
+    typeof evt.providerID === 'string'
+      ? evt.providerID
+      : typeof part.providerID === 'string'
+        ? part.providerID
+        : undefined
+  if (modelId) {
+    ctx.reportedModel = providerId ? `${providerId}/${modelId}` : modelId
+  }
+
   switch (evt.type) {
     case 'text': {
       const t = typeof part.text === 'string' ? part.text : ''
@@ -179,7 +185,9 @@ export function parseOpenCodeJsonLine(line: string, ctx: OpenCodeJsonContext): C
           kind: 'error',
           code: ctx.error.code,
           message,
-          recoverable: ctx.error.code !== 'quota-exceeded'
+          recoverable:
+            ctx.error.code !== 'quota-exceeded' &&
+            ctx.error.code !== 'provider-not-authenticated'
         }
       ]
     }

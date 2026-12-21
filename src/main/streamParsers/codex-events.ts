@@ -1,17 +1,8 @@
 import type { CliEvent, CliRunError } from '../../common/types'
 
-/**
- * State gathered from `codex exec --json` while it runs. The CLI prints one
- * JSON object per line:
- *
- *   {"type":"thread.started","thread_id":"…"}
- *   {"type":"turn.started"}
- *   {"type":"item.completed","item":{"type":"agent_message","text":"…"}}
- *   {"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}
- *   {"type":"error","message":"…"} / {"type":"turn.failed","error":{"message":"…"}}
- */
 export interface CodexParseContext {
   threadId?: string
+  reportedModel?: string
   lastMessage?: string
   tokensIn: number
   tokensOut: number
@@ -22,11 +13,17 @@ export function createCodexParseContext(): CodexParseContext {
   return { tokensIn: 0, tokensOut: 0 }
 }
 
-/** Plan limits and 429s: asking again cannot help until the limit resets. */
 const QUOTA_TEXT = /usage limit|rate limit|quota|too many requests|429/i
+const AUTH_TEXT = /not logged in|unauthenticated|unauthorized|401|authentication|codex login|missing credentials/i
 
 export function classifyCodexError(message: string): CliRunError {
-  return { code: QUOTA_TEXT.test(message) ? 'quota-exceeded' : 'unknown', message }
+  if (QUOTA_TEXT.test(message)) {
+    return { code: 'quota-exceeded', message }
+  }
+  if (AUTH_TEXT.test(message)) {
+    return { code: 'provider-not-authenticated', message }
+  }
+  return { code: 'unknown', message }
 }
 
 export interface CodexLineResult {
@@ -45,12 +42,18 @@ export function parseCodexLine(line: string, ctx: CodexParseContext): CodexLineR
   }
   if (!json || typeof json !== 'object') return { events: [], unparseable: true }
 
+  if (typeof json.model === 'string' && json.model) {
+    ctx.reportedModel = json.model
+  }
+
   switch (json.type) {
     case 'thread.started':
+    case 'session.configured':
       if (typeof json.thread_id === 'string') ctx.threadId = json.thread_id
       return { events: [] }
     case 'item.completed':
-    case 'item.updated': {
+    case 'item.updated':
+    case 'item.started': {
       const item = json.item ?? {}
       if (item.type === 'agent_message' && typeof item.text === 'string') {
         if (json.type === 'item.completed') ctx.lastMessage = item.text
@@ -58,6 +61,23 @@ export function parseCodexLine(line: string, ctx: CodexParseContext): CodexLineR
       }
       if (item.type === 'reasoning' && typeof item.text === 'string') {
         return { events: [{ kind: 'thinking', text: item.text }] }
+      }
+      if (
+        (item.type === 'command_execution' || item.type === 'mcp_tool_call' || item.type === 'file_change') &&
+        json.type === 'item.started'
+      ) {
+        const id = String(item.id ?? `codex-${Date.now()}`)
+        const tool = String(item.tool ?? item.type)
+        return {
+          events: [
+            {
+              kind: 'tool-call',
+              id,
+              tool,
+              input: item.command ? { command: item.command } : (item.arguments ?? item)
+            }
+          ]
+        }
       }
       return { events: [] }
     }
@@ -79,7 +99,16 @@ export function parseCodexLine(line: string, ctx: CodexParseContext): CodexLineR
             : 'Codex session failed'
       ctx.error = classifyCodexError(message)
       return {
-        events: [{ kind: 'error', code: ctx.error.code, message, recoverable: ctx.error.code !== 'quota-exceeded' }]
+        events: [
+          {
+            kind: 'error',
+            code: ctx.error.code,
+            message,
+            recoverable:
+              ctx.error.code !== 'quota-exceeded' &&
+              ctx.error.code !== 'provider-not-authenticated'
+          }
+        ]
       }
     }
     default:

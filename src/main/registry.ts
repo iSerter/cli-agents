@@ -56,11 +56,15 @@ export class CliAgentRegistry {
 
   /**
    * Convert detection results to the `ProviderStatus` shape used elsewhere
-   * by callers (a settings screen, a default-provider picker).
+   * by callers (a settings screen, `smartflows doctor`).
    */
-  async getProviderStatuses(opts?: { force?: boolean }): Promise<ProviderStatus[]> {
+  async getProviderStatuses(
+    opts?: { force?: boolean; requireSubscriptionAuth?: boolean }
+  ): Promise<ProviderStatus[]> {
     const all = await this.detectAll(opts)
-    return Object.entries(all).map(([id, det]) => detectionToStatus(id as CliProviderId, det))
+    return Object.entries(all).map(([id, det]) =>
+      detectionToStatus(id as CliProviderId, det, opts?.requireSubscriptionAuth)
+    )
   }
 
   invalidateCache(id?: CliProviderId): void {
@@ -76,7 +80,11 @@ export class CliAgentRegistry {
   }
 }
 
-function detectionToStatus(id: CliProviderId, det: DetectionResult): ProviderStatus {
+function detectionToStatus(
+  id: CliProviderId,
+  det: DetectionResult,
+  requireSubscriptionAuth = false
+): ProviderStatus {
   let reason: ProviderStatus['reason']
   let available = false
   if (!det.installed) {
@@ -85,6 +93,8 @@ function detectionToStatus(id: CliProviderId, det: DetectionResult): ProviderSta
     reason = 'version-mismatch'
   } else if (det.authStatus === 'missing') {
     reason = 'not-authenticated'
+  } else if (requireSubscriptionAuth && det.authMethod === 'api-key') {
+    reason = 'api-key-disallowed'
   } else {
     reason = 'ready'
     available = true
@@ -94,6 +104,10 @@ function detectionToStatus(id: CliProviderId, det: DetectionResult): ProviderSta
     available,
     reason,
     version: det.version,
+    detail: det.authDetail,
+    authMethod: det.authMethod,
+    subscriptionTier: det.subscriptionTier,
+    loginExpiresAt: det.loginExpiresAt,
     installHint: det.installHint,
     docsUrl: det.docsUrl,
     installUrl: det.installUrl

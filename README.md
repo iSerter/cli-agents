@@ -37,12 +37,9 @@ What you get:
 
 ## Install
 
-Not published to npm yet. Install it from GitHub. The built `dist/` is committed,
-so no build step runs on install:
-
 ```bash
-pnpm add github:iSerter/cli-agents
-# or: npm install github:iSerter/cli-agents
+npm install @iserter/cli-agents
+# or: pnpm add @iserter/cli-agents
 ```
 
 Requires Node.js 22 or later. Install and sign in to the CLIs you want to use.
