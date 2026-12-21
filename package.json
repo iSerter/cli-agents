@@ -1,0 +1,61 @@
+{
+  "name": "@iserter/cli-agents",
+  "version": "0.1.0",
+  "description": "Run AI coding agent CLIs (Claude Code, Codex, Antigravity, Gemini CLI, OpenCode) headless from Node, with one interface, normalized events and a fake for tests.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Ilyas Serter",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iSerter/cli-agents.git"
+  },
+  "homepage": "https://github.com/iSerter/cli-agents#readme",
+  "bugs": "https://github.com/iSerter/cli-agents/issues",
+  "keywords": [
+    "ai",
+    "agents",
+    "cli",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "gemini-cli",
+    "opencode",
+    "headless"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepare": "tsup"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsup": "^9.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
+  "packageManager": "pnpm@10.34.9"
+}
