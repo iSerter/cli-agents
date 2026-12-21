@@ -43,8 +43,7 @@
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "prepare": "tsup"
+    "test:watch": "vitest"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
