@@ -6,6 +6,6 @@ export default defineConfig({
   target: 'node22',
   platform: 'node',
   dts: true,
-  sourcemap: true,
+  sourcemap: false,
   clean: true
 })

@@ -38,7 +38,8 @@ What you get:
 
 ## Install
 
-Not published to npm yet. Install from GitHub; the `prepare` script builds it:
+Not published to npm yet. Install it from GitHub. The built `dist/` is committed,
+so no build step runs on install:
 
 ```bash
 pnpm add github:iSerter/cli-agents
@@ -149,7 +150,7 @@ Roadmap:
 pnpm install
 pnpm typecheck
 pnpm test     # no real CLI is called; tests use stand-in binaries on PATH
-pnpm build
+pnpm build    # commit the updated dist/ with your change; CI checks it is current
 ```
 
 ## License
