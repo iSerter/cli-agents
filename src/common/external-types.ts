@@ -1,6 +1,5 @@
 export type ProviderId =
   | 'claude-code'
-  | 'gemini-cli'
   | 'opencode'
   | 'antigravity'
   | 'codex'

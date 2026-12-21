@@ -122,10 +122,6 @@ describe('CliAgentRegistry.getProviderStatuses', () => {
         versionTooOld: false,
         minimumVersion: '1.0.0'
       }),
-      'gemini-cli': fakeProvider('gemini-cli', {
-        installed: false,
-        authStatus: 'unknown'
-      }),
       opencode: fakeProvider('opencode', {
         installed: false,
         authStatus: 'unknown'
@@ -153,7 +149,6 @@ describe('CliAgentRegistry.getProviderStatuses', () => {
         minimumVersion: '1.0.0',
         installHint: 'Upgrade Claude Code to 1.0.0 or newer.'
       }),
-      'gemini-cli': fakeProvider('gemini-cli', { installed: false, authStatus: 'unknown' }),
       opencode: fakeProvider('opencode', { installed: false, authStatus: 'unknown' })
     })
     const claude = (await reg.getProviderStatuses()).find((s) => s.id === 'claude-code')!
@@ -169,7 +164,6 @@ describe('CliAgentRegistry.getProviderStatuses', () => {
         authStatus: 'unknown',
         installHint: 'npm install -g @anthropic-ai/claude-code'
       }),
-      'gemini-cli': fakeProvider('gemini-cli', { installed: false, authStatus: 'unknown' }),
       opencode: fakeProvider('opencode', { installed: false, authStatus: 'unknown' })
     })
     const claude = (await reg.getProviderStatuses()).find((s) => s.id === 'claude-code')!
@@ -187,7 +181,6 @@ describe('CliAgentRegistry.getProviderStatuses', () => {
         versionTooOld: false,
         minimumVersion: '1.0.0'
       }),
-      'gemini-cli': fakeProvider('gemini-cli', { installed: false, authStatus: 'unknown' }),
       opencode: fakeProvider('opencode', { installed: false, authStatus: 'unknown' })
     })
     const claude = (await reg.getProviderStatuses()).find((s) => s.id === 'claude-code')!
@@ -212,7 +205,6 @@ describe('CliAgentRegistry.getProviderStatuses', () => {
     }
     const reg = new CliAgentRegistry({
       'claude-code': provider,
-      'gemini-cli': fakeProvider('gemini-cli', { installed: false, authStatus: 'unknown' }),
       opencode: fakeProvider('opencode', { installed: false, authStatus: 'unknown' })
     })
     await reg.detect('claude-code')

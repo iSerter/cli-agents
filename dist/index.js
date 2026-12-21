@@ -4,7 +4,6 @@ var CLI_PROVIDER_IDS = [
   "claude-code",
   "codex",
   "fake",
-  "gemini-cli",
   "opencode"
 ];
 
@@ -1437,266 +1436,11 @@ var FakeProvider = class {
   }
 };
 
-// src/main/streamParsers/gemini-events.ts
-var TOOL_LINE = /^\[tool:([^\]]+)\]\s*(.*)$/i;
-var ERROR_LINE = /^(?:error|fatal)[:\s]+(.+)$/i;
+// src/main/streamParsers/opencode-events.ts
 var _counter3 = 0;
 function generateId3() {
   _counter3 = (_counter3 + 1) % 1e6;
-  return `gemini-${Date.now()}-${_counter3}`;
-}
-function parseGeminiLine(line) {
-  const text = line.trim();
-  if (!text) return [];
-  const toolMatch = TOOL_LINE.exec(text);
-  if (toolMatch) {
-    const tool = toolMatch[1].trim();
-    const rest = toolMatch[2].trim();
-    const id = generateId3();
-    if (rest.startsWith("->") || /^result/i.test(rest)) {
-      const output = rest.replace(/^->|^result[:\s]+/i, "").trim();
-      return [{ kind: "tool-result", id, tool, output, ok: true }];
-    }
-    return [{ kind: "tool-call", id, tool, input: rest }];
-  }
-  const errMatch = ERROR_LINE.exec(text);
-  if (errMatch) {
-    return [
-      {
-        kind: "error",
-        code: "unknown",
-        message: errMatch[1],
-        recoverable: false
-      }
-    ];
-  }
-  return [{ kind: "message", role: "assistant", text, markdown: false }];
-}
-var GEMINI_QUOTA_TEXT = /rate limit|quota|too many requests|429|resource_exhausted/i;
-var GEMINI_AUTH_TEXT = /IneligibleTierError|Error authenticating|no longer supported|UNAUTHENTICATED|not logged in|please (?:log ?in|sign in)|invalid api key/i;
-function classifyGeminiError(message, status) {
-  if (GEMINI_AUTH_TEXT.test(message)) {
-    return { code: "provider-not-authenticated", message, ...status !== void 0 ? { status } : {} };
-  }
-  const quota = status === 429 || GEMINI_QUOTA_TEXT.test(message);
-  return { code: quota ? "quota-exceeded" : "unknown", message, ...status !== void 0 ? { status } : {} };
-}
-function parseGeminiJsonOutput(rawStdout) {
-  let json;
-  try {
-    json = JSON.parse(rawStdout.trim());
-  } catch {
-    return {};
-  }
-  if (!json || typeof json !== "object") return {};
-  const out = {};
-  if (typeof json.session_id === "string" && json.session_id) out.sessionId = json.session_id;
-  if (json.error && typeof json.error === "object") {
-    const message = typeof json.error.message === "string" && json.error.message ? json.error.message : "Gemini CLI session failed";
-    out.error = classifyGeminiError(message, typeof json.error.code === "number" ? json.error.code : void 0);
-  }
-  const models = json.stats?.models;
-  if (models && typeof models === "object") {
-    let tokensIn = 0;
-    let tokensOut = 0;
-    for (const entry of Object.values(models)) {
-      const tokens = entry?.tokens;
-      if (!tokens || typeof tokens !== "object") continue;
-      if (typeof tokens.prompt === "number") tokensIn += tokens.prompt;
-      if (typeof tokens.candidates === "number") tokensOut += tokens.candidates;
-      else if (typeof tokens.total === "number" && typeof tokens.prompt === "number") {
-        tokensOut += Math.max(0, tokens.total - tokens.prompt);
-      }
-    }
-    if (tokensIn) out.tokensIn = tokensIn;
-    if (tokensOut) out.tokensOut = tokensOut;
-  }
-  if (typeof json.response === "string" && json.response.trim()) out.response = json.response;
-  return out;
-}
-
-// src/main/providers/gemini-cli.ts
-var MINIMUM_VERSION4 = "0.1.0";
-var BINARY4 = "gemini";
-var DOCS_URL4 = "https://github.com/google-gemini/gemini-cli";
-var INSTALL_URL4 = "https://github.com/google-gemini/gemini-cli?tab=readme-ov-file#installation";
-var INSTALL_HINT4 = `Install the Gemini CLI from ${DOCS_URL4} and authenticate.`;
-var CAPABILITIES5 = {
-  mcp: true,
-  streamJson: false,
-  abortSignal: true
-};
-var GeminiCliProvider = class {
-  id = "gemini-cli";
-  capabilities = CAPABILITIES5;
-  minimumVersion = MINIMUM_VERSION4;
-  procs = new ProcessManager();
-  async detect() {
-    const binary = await whichBinary(BINARY4);
-    if (!binary) {
-      return {
-        installed: false,
-        authStatus: "unknown",
-        installHint: INSTALL_HINT4,
-        docsUrl: DOCS_URL4,
-        installUrl: INSTALL_URL4,
-        minimumVersion: MINIMUM_VERSION4
-      };
-    }
-    const probe = await probeVersion({ binary });
-    const versionTooOld = !isVersionAtLeast(probe.version, MINIMUM_VERSION4);
-    return {
-      installed: true,
-      version: probe.version,
-      binaryPath: binary,
-      authStatus: "unknown",
-      versionTooOld,
-      minimumVersion: MINIMUM_VERSION4,
-      installHint: versionTooOld ? `Gemini CLI ${probe.version ?? "unknown"} is older than ${MINIMUM_VERSION4}. Update and retry.` : void 0,
-      docsUrl: DOCS_URL4,
-      installUrl: INSTALL_URL4
-    };
-  }
-  async run(req) {
-    const started = Date.now();
-    const detection = await this.detect();
-    if (!detection.installed || !detection.binaryPath) {
-      req.onEvent({
-        kind: "error",
-        code: "provider-not-installed",
-        message: "Gemini CLI is not installed or not on PATH.",
-        recoverable: false,
-        hint: INSTALL_HINT4
-      });
-      return { exitCode: -1, durationMs: Date.now() - started };
-    }
-    if (detection.versionTooOld) {
-      req.onEvent({
-        kind: "error",
-        code: "provider-version-too-old",
-        message: `Gemini CLI ${detection.version} is older than ${MINIMUM_VERSION4}.`,
-        recoverable: false,
-        hint: detection.installHint
-      });
-      return { exitCode: -1, durationMs: Date.now() - started };
-    }
-    const isJsonMode = req.outputMode === "json" || !!req.jsonSchema;
-    const args = ["--yolo"];
-    const composedPrompt = req.systemPrompt ? `${req.systemPrompt}
-
----
-
-${req.prompt}` : req.prompt;
-    if (isJsonMode) {
-      args.push("--output-format", "json");
-      args.push("-p", composedPrompt);
-    }
-    if (req.model) args.push("--model", req.model);
-    req.onEvent({ kind: "session-start", provider: "gemini-cli", model: req.model, cwd: req.cwd });
-    let rawStdout = "";
-    const stderrLines = [];
-    const managed = this.procs.spawn(
-      {
-        binary: detection.binaryPath,
-        args,
-        cwd: req.cwd,
-        // Project folders are user-owned and explicitly opted into for execution;
-        // trust the workspace so headless runs don't hit the interactive prompt.
-        // See https://geminicli.com/docs/cli/trusted-folders/#headless-and-automated-environments
-        env: { GEMINI_CLI_TRUST_WORKSPACE: "true" },
-        signal: req.signal,
-        timeoutMs: req.timeoutMs
-      },
-      {
-        onStdoutLine: (line) => {
-          rawStdout += `${line}
-`;
-          if (isJsonMode) return;
-          for (const ev of parseGeminiLine(line)) req.onEvent(ev);
-        },
-        onStderrLine: (line) => {
-          if (!line.trim()) return;
-          stderrLines.push(line);
-          req.onEvent({ kind: "message", role: "system", text: line, markdown: false });
-        },
-        onSpawnError: (err) => {
-          req.onEvent({
-            kind: "error",
-            code: "subprocess-crashed",
-            message: `Failed to spawn gemini: ${err.message}`,
-            recoverable: false
-          });
-        }
-      }
-    );
-    if (isJsonMode) {
-      try {
-        managed.child.stdin.end();
-      } catch {
-      }
-    } else {
-      try {
-        managed.child.stdin.write(composedPrompt);
-        managed.child.stdin.end();
-      } catch {
-      }
-    }
-    const { code, timedOut } = await managed.exit;
-    const durationMs = Date.now() - started;
-    let structuredOutput;
-    let tokensIn;
-    let tokensOut;
-    let sessionId;
-    let error;
-    if (isJsonMode && rawStdout.trim()) {
-      const parsed = parseGeminiJsonOutput(rawStdout);
-      tokensIn = parsed.tokensIn;
-      tokensOut = parsed.tokensOut;
-      sessionId = parsed.sessionId;
-      error = parsed.error;
-      if (parsed.response) {
-        req.onEvent({ kind: "message", role: "assistant", text: parsed.response, markdown: true });
-        const extracted = extractJsonCandidate(parsed.response);
-        structuredOutput = extracted !== void 0 ? extracted : parsed.response;
-      }
-    }
-    if (!error && code !== 0 && !timedOut) {
-      const stderr = stderrLines.join("\n");
-      const classified = classifyGeminiError(stderr);
-      if (classified.code !== "unknown") {
-        error = { ...classified, message: stderrLines.find((l) => /Error|not supported|log ?in/i.test(l)) ?? stderrLines[0] ?? classified.message };
-      }
-    }
-    if (timedOut) {
-      const limitSec = Math.round((req.timeoutMs ?? 10 * 60 * 1e3) / 1e3);
-      error = {
-        code: "cancelled",
-        message: `Gemini CLI session timed out after ${limitSec}s${error ? ` (${error.message})` : ""}`
-      };
-    }
-    req.onEvent({ kind: "session-end", durationMs, ok: code === 0 && !timedOut && !error });
-    return {
-      exitCode: code ?? -1,
-      durationMs,
-      ...tokensIn ? { tokensIn } : {},
-      ...tokensOut ? { tokensOut } : {},
-      ...structuredOutput !== void 0 ? { structuredOutput } : {},
-      ...rawStdout ? { rawOutput: rawStdout } : {},
-      ...error ? { error } : {},
-      ...sessionId ? { sessionId } : {},
-      ...timedOut ? { timedOut } : {}
-    };
-  }
-  async cancel() {
-    await this.procs.cancelCurrent();
-  }
-};
-
-// src/main/streamParsers/opencode-events.ts
-var _counter4 = 0;
-function generateId4() {
-  _counter4 = (_counter4 + 1) % 1e6;
-  return `opencode-${Date.now()}-${_counter4}`;
+  return `opencode-${Date.now()}-${_counter3}`;
 }
 function parseOpenCodeLine(line) {
   const text = line.trim();
@@ -1721,7 +1465,7 @@ function parseOpenCodeLine(line) {
           return [
             {
               kind: "tool-call",
-              id: String(evt.id ?? generateId4()),
+              id: String(evt.id ?? generateId3()),
               tool: String(evt.tool ?? evt.name ?? "unknown"),
               input: evt.input ?? evt.arguments ?? {}
             }
@@ -1731,7 +1475,7 @@ function parseOpenCodeLine(line) {
           return [
             {
               kind: "tool-result",
-              id: String(evt.id ?? generateId4()),
+              id: String(evt.id ?? generateId3()),
               tool: String(evt.tool ?? evt.name ?? "unknown"),
               output: evt.output ?? evt.result ?? null,
               ok: evt.is_error !== true && evt.error == null
@@ -1791,7 +1535,7 @@ function parseOpenCodeJsonLine(line, ctx) {
     }
     case "tool_use": {
       const tool = typeof part.tool === "string" ? part.tool : "unknown";
-      const id = typeof part.id === "string" ? part.id : typeof part.callID === "string" ? part.callID : generateId4();
+      const id = typeof part.id === "string" ? part.id : typeof part.callID === "string" ? part.callID : generateId3();
       const state = part.state ?? {};
       return [{ kind: "tool-call", id, tool, input: state.input ?? part.input ?? {} }];
     }
@@ -1827,45 +1571,45 @@ function parseOpenCodeJsonLine(line, ctx) {
 }
 
 // src/main/providers/opencode.ts
-var MINIMUM_VERSION5 = "0.1.0";
-var BINARY5 = "opencode";
-var DOCS_URL5 = "https://opencode.ai";
-var INSTALL_URL5 = "https://opencode.ai/docs/getting-started";
-var INSTALL_HINT5 = `Install OpenCode from ${DOCS_URL5} and run \`opencode --version\` to verify.`;
-var CAPABILITIES6 = {
+var MINIMUM_VERSION4 = "0.1.0";
+var BINARY4 = "opencode";
+var DOCS_URL4 = "https://opencode.ai";
+var INSTALL_URL4 = "https://opencode.ai/docs/getting-started";
+var INSTALL_HINT4 = `Install OpenCode from ${DOCS_URL4} and run \`opencode --version\` to verify.`;
+var CAPABILITIES5 = {
   mcp: true,
   streamJson: false,
   abortSignal: true
 };
 var OpenCodeProvider = class {
   id = "opencode";
-  capabilities = CAPABILITIES6;
-  minimumVersion = MINIMUM_VERSION5;
+  capabilities = CAPABILITIES5;
+  minimumVersion = MINIMUM_VERSION4;
   procs = new ProcessManager();
   async detect() {
-    const binary = await whichBinary(BINARY5);
+    const binary = await whichBinary(BINARY4);
     if (!binary) {
       return {
         installed: false,
         authStatus: "unknown",
-        installHint: INSTALL_HINT5,
-        docsUrl: DOCS_URL5,
-        installUrl: INSTALL_URL5,
-        minimumVersion: MINIMUM_VERSION5
+        installHint: INSTALL_HINT4,
+        docsUrl: DOCS_URL4,
+        installUrl: INSTALL_URL4,
+        minimumVersion: MINIMUM_VERSION4
       };
     }
     const probe = await probeVersion({ binary });
-    const versionTooOld = !isVersionAtLeast(probe.version, MINIMUM_VERSION5);
+    const versionTooOld = !isVersionAtLeast(probe.version, MINIMUM_VERSION4);
     return {
       installed: true,
       version: probe.version,
       binaryPath: binary,
       authStatus: "unknown",
       versionTooOld,
-      minimumVersion: MINIMUM_VERSION5,
-      installHint: versionTooOld ? `OpenCode ${probe.version ?? "unknown"} is older than ${MINIMUM_VERSION5}. Update and retry.` : void 0,
-      docsUrl: DOCS_URL5,
-      installUrl: INSTALL_URL5
+      minimumVersion: MINIMUM_VERSION4,
+      installHint: versionTooOld ? `OpenCode ${probe.version ?? "unknown"} is older than ${MINIMUM_VERSION4}. Update and retry.` : void 0,
+      docsUrl: DOCS_URL4,
+      installUrl: INSTALL_URL4
     };
   }
   async run(req) {
@@ -1877,7 +1621,7 @@ var OpenCodeProvider = class {
         code: "provider-not-installed",
         message: "OpenCode is not installed or not on PATH.",
         recoverable: false,
-        hint: INSTALL_HINT5
+        hint: INSTALL_HINT4
       });
       return { exitCode: -1, durationMs: Date.now() - started };
     }
@@ -1885,7 +1629,7 @@ var OpenCodeProvider = class {
       req.onEvent({
         kind: "error",
         code: "provider-version-too-old",
-        message: `OpenCode ${detection.version} is older than ${MINIMUM_VERSION5}.`,
+        message: `OpenCode ${detection.version} is older than ${MINIMUM_VERSION4}.`,
         recoverable: false,
         hint: detection.installHint
       });
@@ -1983,7 +1727,6 @@ var CliAgentRegistry = class {
     map.set("claude-code", providers?.["claude-code"] ?? new ClaudeCodeProvider());
     map.set("codex", providers?.codex ?? new CodexProvider());
     map.set("fake", providers?.fake ?? new FakeProvider());
-    map.set("gemini-cli", providers?.["gemini-cli"] ?? new GeminiCliProvider());
     map.set("opencode", providers?.["opencode"] ?? new OpenCodeProvider());
     this.providers = map;
   }
@@ -2058,12 +1801,10 @@ export {
   CodexProvider,
   DEFAULT_TERMINATION_LADDER,
   FakeProvider,
-  GeminiCliProvider,
   OpenCodeProvider,
   ProcessManager,
   buildCodexArgs,
   classifyCodexError,
-  classifyGeminiError,
   classifyOpenCodeError,
   compareSemver,
   createAntigravityParseContext,
@@ -2074,8 +1815,6 @@ export {
   parseAntigravityStreamJsonLine,
   parseClaudeStreamJsonLine,
   parseCodexLine,
-  parseGeminiJsonOutput,
-  parseGeminiLine,
   parseOpenCodeJsonLine,
   parseOpenCodeLine,
   prepareCodexJsonSchema,

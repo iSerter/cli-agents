@@ -9,7 +9,6 @@ import { AntigravityProvider } from './providers/antigravity'
 import { ClaudeCodeProvider } from './providers/claude-code'
 import { CodexProvider } from './providers/codex'
 import { FakeProvider } from './providers/fake'
-import { GeminiCliProvider } from './providers/gemini-cli'
 import { OpenCodeProvider } from './providers/opencode'
 
 export class CliAgentRegistry {
@@ -23,7 +22,6 @@ export class CliAgentRegistry {
     map.set('claude-code', providers?.['claude-code'] ?? new ClaudeCodeProvider())
     map.set('codex', providers?.codex ?? new CodexProvider())
     map.set('fake', providers?.fake ?? new FakeProvider())
-    map.set('gemini-cli', providers?.['gemini-cli'] ?? new GeminiCliProvider())
     map.set('opencode', providers?.['opencode'] ?? new OpenCodeProvider())
     this.providers = map
   }

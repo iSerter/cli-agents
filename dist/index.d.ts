@@ -1,7 +1,7 @@
 import { ChildProcessWithoutNullStreams } from 'child_process';
 import { EventEmitter } from 'events';
 
-type ProviderId = 'claude-code' | 'gemini-cli' | 'opencode' | 'antigravity' | 'codex' | 'fake';
+type ProviderId = 'claude-code' | 'opencode' | 'antigravity' | 'codex' | 'fake';
 type AgentErrorCode = 'provider-not-installed' | 'provider-not-authenticated' | 'provider-version-too-old' | 'rate-limited' | 'quota-exceeded' | 'context-overflow' | 'tool-validation-failed' | 'file-write-blocked' | 'subprocess-crashed' | 'cancelled' | 'no-provider' | 'unknown';
 type AgentEvent = {
     kind: 'session-start';
@@ -81,7 +81,7 @@ interface McpServerConfig {
     type?: 'stdio';
 }
 
-type CliProviderId = Extract<ProviderId, 'antigravity' | 'claude-code' | 'codex' | 'fake' | 'gemini-cli' | 'opencode'>;
+type CliProviderId = Extract<ProviderId, 'antigravity' | 'claude-code' | 'codex' | 'fake' | 'opencode'>;
 /** Every CLI provider id, in a stable order (detection, doctor, validation). */
 declare const CLI_PROVIDER_IDS: readonly CliProviderId[];
 /**
@@ -398,16 +398,6 @@ declare class FakeProvider implements CliAgentProvider {
     cancel(): Promise<void>;
 }
 
-declare class GeminiCliProvider implements CliAgentProvider {
-    readonly id: "gemini-cli";
-    readonly capabilities: CliCapabilities;
-    readonly minimumVersion = "0.1.0";
-    private readonly procs;
-    detect(): Promise<DetectionResult>;
-    run(req: CliRunRequest): Promise<CliRunResult>;
-    cancel(): Promise<void>;
-}
-
 declare class OpenCodeProvider implements CliAgentProvider {
     readonly id: "opencode";
     readonly capabilities: CliCapabilities;
@@ -508,33 +498,6 @@ interface StreamParseContext {
 declare function parseClaudeStreamJsonLine(line: string, ctx?: StreamParseContext): ParseOutcome;
 
 /**
- * Gemini CLI streams human-readable text with occasional structured prefixes
- * for tool calls and errors. We parse the well-known prefixes and treat
- * everything else as assistant message text.
- *
- * Loose by design — Gemini CLI's exact output format varies by version.
- * Parse errors are non-fatal: unrecognised lines surface as raw assistant
- * messages so the user can still see what the agent did.
- */
-declare function parseGeminiLine(line: string): CliEvent[];
-declare function classifyGeminiError(message: string, status?: number): CliRunError;
-interface GeminiJsonOutput {
-    /** The model's final answer text (itself usually schema JSON). */
-    response?: string;
-    tokensIn?: number;
-    tokensOut?: number;
-    error?: CliRunError;
-    sessionId?: string;
-}
-/**
- * Reads `gemini --output-format json` stdout: a single object with the
- * model's `response`, per-model token `stats`, an `error` object on failure
- * and a `session_id`. Never throws — unparseable output yields `{}` and the
- * caller reports "no output".
- */
-declare function parseGeminiJsonOutput(rawStdout: string): GeminiJsonOutput;
-
-/**
  * OpenCode emits a mix of structured JSON events (`{"event":"...", ...}`)
  * and plain text. We try JSON first; if that fails the line falls through
  * to text. The structured events we know about: `assistant`, `tool_call`,
@@ -596,5 +559,5 @@ interface CodexLineResult {
 }
 declare function parseCodexLine(line: string, ctx: CodexParseContext): CodexLineResult;
 
-export { AntigravityProvider, CLI_PROVIDER_IDS, ClaudeCodeProvider, CliAgentRegistry, CodexProvider, DEFAULT_TERMINATION_LADDER, FakeProvider, GeminiCliProvider, OpenCodeProvider, ProcessManager, buildCodexArgs, classifyCodexError, classifyGeminiError, classifyOpenCodeError, compareSemver, createAntigravityParseContext, createCodexParseContext, createOpenCodeJsonContext, extractJsonCandidate, isVersionAtLeast, parseAntigravityStreamJsonLine, parseClaudeStreamJsonLine, parseCodexLine, parseGeminiJsonOutput, parseGeminiLine, parseOpenCodeJsonLine, parseOpenCodeLine, prepareCodexJsonSchema, probeVersion, whichBinary };
-export type { AntigravityParseContext, CliAgentProvider, CliCapabilities, CliEffort, CliEvent, CliProviderId, CliRunError, CliRunRequest, CliRunResult, CodexParseContext, DetectionResult, FakeCall, FakeScript, FakeStep, GeminiJsonOutput, ManagedProcess, OpenCodeJsonContext, ProcessExit, SpawnOptions, TerminationStep, VersionProbeResult };
+export { AntigravityProvider, CLI_PROVIDER_IDS, ClaudeCodeProvider, CliAgentRegistry, CodexProvider, DEFAULT_TERMINATION_LADDER, FakeProvider, OpenCodeProvider, ProcessManager, buildCodexArgs, classifyCodexError, classifyOpenCodeError, compareSemver, createAntigravityParseContext, createCodexParseContext, createOpenCodeJsonContext, extractJsonCandidate, isVersionAtLeast, parseAntigravityStreamJsonLine, parseClaudeStreamJsonLine, parseCodexLine, parseOpenCodeJsonLine, parseOpenCodeLine, prepareCodexJsonSchema, probeVersion, whichBinary };
+export type { AntigravityParseContext, CliAgentProvider, CliCapabilities, CliEffort, CliEvent, CliProviderId, CliRunError, CliRunRequest, CliRunResult, CodexParseContext, DetectionResult, FakeCall, FakeScript, FakeStep, ManagedProcess, OpenCodeJsonContext, ProcessExit, SpawnOptions, TerminationStep, VersionProbeResult };

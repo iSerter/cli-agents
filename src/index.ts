@@ -33,14 +33,12 @@ export { AntigravityProvider } from './main/providers/antigravity'
 export { ClaudeCodeProvider } from './main/providers/claude-code'
 export { CodexProvider, buildCodexArgs, prepareCodexJsonSchema } from './main/providers/codex'
 export { FakeProvider, type FakeCall, type FakeScript, type FakeStep } from './main/providers/fake'
-export { GeminiCliProvider } from './main/providers/gemini-cli'
 export { OpenCodeProvider } from './main/providers/opencode'
 
 export { CliAgentRegistry } from './main/registry'
 
 export { parseAntigravityStreamJsonLine, type AntigravityParseContext, createAntigravityParseContext } from './main/streamParsers/antigravity-events'
 export { parseClaudeStreamJsonLine } from './main/streamParsers/stream-json'
-export { parseGeminiLine, parseGeminiJsonOutput, classifyGeminiError, type GeminiJsonOutput } from './main/streamParsers/gemini-events'
 export {
   parseOpenCodeLine,
   parseOpenCodeJsonLine,

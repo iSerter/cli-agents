@@ -7,7 +7,6 @@ Run AI coding agent CLIs headless from Node.js through one interface:
 | `claude-code` | `claude`   | `claude --print --output-format stream-json \| json`  |
 | `codex`       | `codex`    | `codex exec --json` (prompt on stdin)                 |
 | `antigravity` | `agy`      | `agy -p … --output-format stream-json \| json`        |
-| `gemini-cli`  | `gemini`   | `gemini --yolo [-p … --output-format json]`           |
 | `opencode`    | `opencode` | `opencode run --format json \| default`               |
 | `fake`        | none       | Scripted answers for tests; spawns nothing            |
 
@@ -118,7 +117,6 @@ defaults:
 | `claude-code` | Streaming mode passes `--dangerously-skip-permissions`. JSON mode does so only if `dangerousSkipPermissions` is set. `allowedTools` is honoured. |
 | `codex`       | `--sandbox workspace-write`. `dangerousSkipPermissions` switches to `--dangerously-bypass-approvals-and-sandbox`. |
 | `antigravity` | Always passes `--dangerously-skip-permissions`.                                                        |
-| `gemini-cli`  | Always passes `--yolo` and sets `GEMINI_CLI_TRUST_WORKSPACE=true`.                                     |
 | `opencode`    | Whatever your OpenCode permission config says.                                                        |
 
 The child process inherits the parent's environment, with `PWD` set to `cwd`.
@@ -128,7 +126,7 @@ environment allowlist are on the roadmap.
 
 ## Status
 
-`0.x`: extracted from a production app where it drives all five CLIs, and
+`0.x`: extracted from a production app where it drives all four CLIs, and
 published so other projects can reuse it. Expect breaking changes before 1.0.
 CLIs change their flags and output formats often. Unknown event types are
 ignored rather than dumped into transcripts, but keep your CLIs within the

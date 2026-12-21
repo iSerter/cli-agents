@@ -2,7 +2,7 @@ import type { AgentErrorCode, AgentEvent, ProviderId, McpServerConfig } from './
 
 export type CliProviderId = Extract<
   ProviderId,
-  'antigravity' | 'claude-code' | 'codex' | 'fake' | 'gemini-cli' | 'opencode'
+  'antigravity' | 'claude-code' | 'codex' | 'fake' | 'opencode'
 >
 
 /** Every CLI provider id, in a stable order (detection, doctor, validation). */
@@ -11,7 +11,6 @@ export const CLI_PROVIDER_IDS: readonly CliProviderId[] = [
   'claude-code',
   'codex',
   'fake',
-  'gemini-cli',
   'opencode'
 ]
 
