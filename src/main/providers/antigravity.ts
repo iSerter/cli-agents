@@ -39,6 +39,24 @@ const CAPABILITIES: CliCapabilities = {
   abortSignal: true
 }
 
+/**
+ * Shell commands a read-only run may use. Headless agy denies any command that
+ * no rule allows and then ends the turn with an empty response. It has no
+ * built-in search tool, so without these it cannot explore a repository.
+ */
+const READ_ONLY_COMMANDS = [
+  'cat',
+  'find',
+  'git grep',
+  'git ls-files',
+  'grep',
+  'head',
+  'ls',
+  'rg',
+  'tail',
+  'wc'
+]
+
 export function buildAntigravityArgs(req: CliRunRequest, promptFile: string): string[] {
   const isJsonMode = req.outputMode === 'json'
   const mode = req.mode ?? 'read-only'
@@ -51,6 +69,10 @@ export function buildAntigravityArgs(req: CliRunRequest, promptFile: string): st
 
   if (mode === 'read-only') {
     args.push('--mode', 'plan', '--sandbox')
+    args.push(
+      '--settings',
+      JSON.stringify({ permissions: { allow: READ_ONLY_COMMANDS.map((c) => `command(${c})`) } })
+    )
   } else {
     if (req.dangerousSkipPermissions) {
       args.push('--mode', 'auto', '--dangerously-skip-permissions')
@@ -66,7 +88,11 @@ export function buildAntigravityArgs(req: CliRunRequest, promptFile: string): st
   if (req.effort) args.push('--effort', req.effort)
   if (req.resumeSessionId) args.push('--resume', req.resumeSessionId)
 
-  args.push('-p', `Please read and follow the instructions in ${promptFile}`)
+  const readOnlyNote =
+    mode === 'read-only'
+      ? `This is a read-only session. The only shell commands permitted are: ${READ_ONLY_COMMANDS.join(', ')}. Any other command, output redirection or sandbox bypass is denied and ends the session without an answer. `
+      : ''
+  args.push('-p', `${readOnlyNote}Please read and follow the instructions in ${promptFile}`)
   return args
 }
 

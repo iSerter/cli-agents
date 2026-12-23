@@ -82,6 +82,19 @@ describe('L1: enforced read-only vs write CLI arguments and configs', () => {
     expect(args).not.toContain('--dangerously-skip-permissions')
   })
 
+  it('allows agy only read-only shell commands, and only in read-only mode', () => {
+    const args = buildAntigravityArgs({ ...baseReq, mode: 'read-only' }, '/tmp/p.txt')
+    const { allow } = JSON.parse(args[args.indexOf('--settings') + 1]!).permissions
+    expect(allow).toContain('command(grep)')
+    expect(allow).not.toContain('command(*)')
+    expect(args.at(-1)).toContain('only shell commands permitted')
+    expect(args.at(-1)).toMatch(/instructions in \/tmp\/p\.txt$/)
+
+    const write = buildAntigravityArgs({ ...baseReq, mode: 'write' }, '/tmp/p.txt')
+    expect(write).not.toContain('--settings')
+    expect(write.at(-1)).not.toContain('read-only session')
+  })
+
   it('passes --sandbox read-only --ephemeral to codex and omits --ephemeral when resuming', () => {
     const stateless = buildCodexArgs(baseReq, { lastMessageFile: '/tmp/last' })
     expect(stateless[stateless.indexOf('--sandbox') + 1]).toBe('read-only')

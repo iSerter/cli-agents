@@ -1,6 +1,6 @@
 {
   "name": "@iserter/cli-agents",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Run AI coding agent CLIs (Claude Code, Codex, Antigravity, OpenCode) headless from Node, with one interface, normalized events and a fake for tests.",
   "type": "module",
   "license": "MIT",

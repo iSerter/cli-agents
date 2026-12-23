@@ -1466,6 +1466,18 @@ var CAPABILITIES = {
   streamJson: true,
   abortSignal: true
 };
+var READ_ONLY_COMMANDS = [
+  "cat",
+  "find",
+  "git grep",
+  "git ls-files",
+  "grep",
+  "head",
+  "ls",
+  "rg",
+  "tail",
+  "wc"
+];
 function buildAntigravityArgs(req, promptFile) {
   const isJsonMode = req.outputMode === "json";
   const mode = req.mode ?? "read-only";
@@ -1477,6 +1489,10 @@ function buildAntigravityArgs(req, promptFile) {
   ];
   if (mode === "read-only") {
     args.push("--mode", "plan", "--sandbox");
+    args.push(
+      "--settings",
+      JSON.stringify({ permissions: { allow: READ_ONLY_COMMANDS.map((c) => `command(${c})`) } })
+    );
   } else {
     if (req.dangerousSkipPermissions) {
       args.push("--mode", "auto", "--dangerously-skip-permissions");
@@ -1490,7 +1506,8 @@ function buildAntigravityArgs(req, promptFile) {
   if (req.model) args.push("--model", req.model);
   if (req.effort) args.push("--effort", req.effort);
   if (req.resumeSessionId) args.push("--resume", req.resumeSessionId);
-  args.push("-p", `Please read and follow the instructions in ${promptFile}`);
+  const readOnlyNote = mode === "read-only" ? `This is a read-only session. The only shell commands permitted are: ${READ_ONLY_COMMANDS.join(", ")}. Any other command, output redirection or sandbox bypass is denied and ends the session without an answer. ` : "";
+  args.push("-p", `${readOnlyNote}Please read and follow the instructions in ${promptFile}`);
   return args;
 }
 var AntigravityProvider = class {

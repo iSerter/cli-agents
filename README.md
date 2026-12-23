@@ -113,7 +113,7 @@ defaults:
 |---------------|-------------------------------------------------------------------------------------------------------|
 | `claude-code` | Streaming mode passes `--dangerously-skip-permissions`. JSON mode does so only if `dangerousSkipPermissions` is set. `allowedTools` is honoured. |
 | `codex`       | `--sandbox workspace-write`. `dangerousSkipPermissions` switches to `--dangerously-bypass-approvals-and-sandbox`. |
-| `antigravity` | Always passes `--dangerously-skip-permissions`.                                                        |
+| `antigravity` | Read-only mode (the default) passes `--sandbox` and allows only read-only shell commands (`grep`, `find`, `ls`, ...). Write mode passes `--mode accept-edits --sandbox`, or `--dangerously-skip-permissions` if `dangerousSkipPermissions` is set. |
 | `opencode`    | Whatever your OpenCode permission config says.                                                        |
 
 The child process inherits the parent's environment, with `PWD` set to `cwd`.
